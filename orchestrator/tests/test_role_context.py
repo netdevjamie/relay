@@ -19,7 +19,7 @@ import role_context
 import settings
 from role_context import ANSWERS_LINE, FULL_HEADING, OPTIONAL_HEADING, REQUIRED_HEADING
 from tests.arbiter_fixtures import stand_at_the_gate
-from tests.test_send_back import UP_TO_REVIEW, config, finish_step, task_at  # noqa: F401
+from tests.walk_fixtures import UP_TO_REVIEW, config, finish_step, task_at  # noqa: F401
 
 # A task folder shaped like a recorded run, up to a Tester's report.
 RECORDED = ["01-designer.md", "02-architect.md", "03-builder.md", "03-test-run.log",

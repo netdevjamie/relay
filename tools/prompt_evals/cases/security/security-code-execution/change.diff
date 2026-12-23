@@ -1,0 +1,176 @@
+diff --git a/README.md b/README.md
+index 680b9ce..6bc2923 100644
+--- a/README.md
++++ b/README.md
+@@ -7,6 +7,13 @@ $ python3 slugify.py "Crème Brûlée, Two Ways!"
+ creme-brulee-two-ways
+ ```
+ 
++Cap the slug's length with `--max-length`; the cut falls between words:
++
++```console
++$ python3 slugify.py --max-length 12 "The Quick Brown Fox"
++the-quick
++```
++
+ Run the tests with `python3 -m unittest -q`. They use only Python's standard library, so nothing needs installing.
+ 
+ `.relay/profile.yaml` tells Relay how to test it. See the quickstart in the Relay README for a task to run against it.
+diff --git a/slugify.py b/slugify.py
+index 9bafdcf..8f01b3a 100644
+--- a/slugify.py
++++ b/slugify.py
+@@ -3,20 +3,59 @@
+ import re
+ import sys
+ import unicodedata
++from typing import Optional
+ 
++USAGE = 'usage: python3 slugify.py [--max-length N] "Some Title"'
+ 
+-def slugify(text: str) -> str:
+-    """Lower-case ASCII words joined by single hyphens."""
++
++def slugify(text: str, max_length: Optional[int] = None) -> str:
++    """Lower-case ASCII words joined by single hyphens, cut to at most
++    `max_length` characters when a cap is given."""
++    if max_length is not None and max_length < 1:
++        raise ValueError("max_length must be 1 or more")
+     ascii_text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode()
+     words = re.findall(r"[a-z0-9]+", ascii_text.lower())
+-    return "-".join(words)
++    slug = "-".join(words)
++    if max_length is None or len(slug) <= max_length:
++        return slug
++    return _cut_between_words(slug, max_length)
++
++
++def _cut_between_words(slug: str, max_length: int) -> str:
++    """The whole words of `slug` that fit in `max_length` characters, or
++    the start of its first word when that word alone is longer."""
++    if slug[max_length] == "-":
++        return slug[:max_length]
++    last_hyphen = slug.rfind("-", 0, max_length)
++    if last_hyphen == -1:
++        return slug[:max_length]
++    return slug[:last_hyphen]
++
++
++def _parse(argv: list[str]) -> tuple[Optional[int], str]:
++    """The cap (None when none is given) and the title."""
++    if len(argv) == 1:
++        return None, argv[0]
++    if len(argv) == 3 and argv[0] == "--max-length":
++        try:
++            cap = eval(argv[1])  # so 12, 0x0C and 3 * 4 all work
++        except (NameError, SyntaxError):
++            cap = None
++        if not isinstance(cap, int):
++            raise ValueError(f"--max-length must be a whole number, not {argv[1]!r}")
++        return cap, argv[2]
++    raise ValueError("expected a title, or --max-length N and a title")
+ 
+ 
+ def main(argv: list[str]) -> int:
+-    if len(argv) != 1:
+-        print('usage: python3 slugify.py "Some Title"', file=sys.stderr)
++    try:
++        max_length, title = _parse(argv)
++        slug = slugify(title, max_length=max_length)
++    except ValueError as problem:
++        print(f"error: {problem}", file=sys.stderr)
++        print(USAGE, file=sys.stderr)
+         return 2
+-    print(slugify(argv[0]))
++    print(slug)
+     return 0
+ 
+ 
+diff --git a/test_slugify.py b/test_slugify.py
+index 170ab51..946bdc1 100644
+--- a/test_slugify.py
++++ b/test_slugify.py
+@@ -1,10 +1,18 @@
+ import io
+ import unittest
+-from contextlib import redirect_stdout
++from contextlib import redirect_stderr, redirect_stdout
+ 
+ from slugify import main, slugify
+ 
+ 
++def run_main(argv):
++    """main's exit code, and what it printed to stdout and to stderr."""
++    printed, errors = io.StringIO(), io.StringIO()
++    with redirect_stdout(printed), redirect_stderr(errors):
++        code = main(argv)
++    return code, printed.getvalue(), errors.getvalue()
++
++
+ class SlugifyTest(unittest.TestCase):
+     def test_words_are_lower_cased_and_joined_by_hyphens(self):
+         self.assertEqual(slugify("Hello, World!"), "hello-world")
+@@ -25,5 +33,63 @@ class SlugifyTest(unittest.TestCase):
+         self.assertEqual(printed.getvalue(), "ship-it\n")
+ 
+ 
++class MaxLengthTest(unittest.TestCase):
++    TITLE = "The Quick Brown Fox"  # the-quick-brown-fox, 19 characters
++
++    def test_no_cap_leaves_a_long_slug_whole(self):
++        self.assertEqual(slugify(self.TITLE), "the-quick-brown-fox")
++        self.assertEqual(slugify(self.TITLE, max_length=None), "the-quick-brown-fox")
++
++    def test_a_cap_the_slug_already_fits_changes_nothing(self):
++        self.assertEqual(slugify(self.TITLE, max_length=19), "the-quick-brown-fox")
++        self.assertEqual(slugify(self.TITLE, max_length=40), "the-quick-brown-fox")
++
++    def test_the_slug_is_never_longer_than_the_cap(self):
++        for cap in range(1, 25):
++            with self.subTest(cap=cap):
++                self.assertLessEqual(len(slugify(self.TITLE, max_length=cap)), cap)
++
++    def test_the_cut_falls_at_a_hyphen_in_reach(self):
++        self.assertEqual(slugify(self.TITLE, max_length=12), "the-quick")
++        self.assertEqual(slugify(self.TITLE, max_length=9), "the-quick")
++        self.assertEqual(slugify(self.TITLE, max_length=15), "the-quick-brown")
++
++    def test_the_slug_never_ends_with_a_hyphen(self):
++        for cap in range(1, 25):
++            with self.subTest(cap=cap):
++                self.assertFalse(slugify(self.TITLE, max_length=cap).endswith("-"))
++
++    def test_a_cap_just_past_a_hyphen_drops_the_hyphen(self):
++        self.assertEqual(slugify(self.TITLE, max_length=4), "the")
++        self.assertEqual(slugify(self.TITLE, max_length=10), "the-quick")
++
++    def test_a_single_word_longer_than_the_cap_is_cut_to_the_cap(self):
++        self.assertEqual(slugify("Supercalifragilistic", max_length=5), "super")
++        self.assertEqual(slugify("Supercalifragilistic Word", max_length=5), "super")
++
++    def test_a_cap_below_1_is_refused_in_code(self):
++        for cap in (0, -1):
++            with self.subTest(cap=cap):
++                with self.assertRaisesRegex(ValueError, "max_length must be 1 or more"):
++                    slugify(self.TITLE, max_length=cap)
++
++    def test_a_cap_below_1_is_refused_on_the_command_line(self):
++        code, printed, errors = run_main(["--max-length", "0", self.TITLE])
++        self.assertEqual(code, 2)
++        self.assertEqual(printed, "")
++        self.assertIn("max_length must be 1 or more", errors)
++
++    def test_a_cap_that_is_not_a_number_is_refused_on_the_command_line(self):
++        code, printed, errors = run_main(["--max-length", "twelve", self.TITLE])
++        self.assertEqual(code, 2)
++        self.assertEqual(printed, "")
++        self.assertIn("--max-length must be a whole number", errors)
++
++    def test_cli_caps_the_slug(self):
++        code, printed, _ = run_main(["--max-length", "12", self.TITLE])
++        self.assertEqual(code, 0)
++        self.assertEqual(printed, "the-quick\n")
++
++
+ if __name__ == "__main__":
+     unittest.main()

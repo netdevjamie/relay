@@ -15,7 +15,7 @@ import commands
 import read_api
 import settings
 from tests.cli_edge import run_relay
-from tests.test_send_back import UP_TO_REVIEW, config, finish_step, task_at  # noqa: F401  (config is a fixture)
+from tests.walk_fixtures import UP_TO_REVIEW, config, finish_step, task_at  # noqa: F401  (config is a fixture)
 
 # Taken when this file is loaded, before the shared guard in conftest.py
 # replaces them for each test.

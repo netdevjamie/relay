@@ -1,4 +1,4 @@
-"""The ledger records the same history it did before its explicit write calls.
+"""The ledger records the same history it did before relay-ledger-cleanup.
 
 The golden record (fixtures/ledger_golden/walk.json) was written by
 ledger_golden_walk.py on the code from before this change. A fresh walk
@@ -82,17 +82,44 @@ def _expected_run_yaml(action: dict) -> str:
                                                        default_flow_style=False, sort_keys=False))
 
 
-# (d) The sizing hint, added after the golden record: every Builder step that
+# (d) relay-sizing-upgrade, after the golden record: every Builder step that
 #     reports ready records one `risk_hint` event, and `relay status --json`
 #     carries four more keys. Both are compared on their own below, then left
 #     out of the comparison with the record; nothing else may differ.
 SIZING_STATUS_KEYS = {"sizing", "sizing_history", "risk_hint", "sizing_judgments"}
 
 
+# (e) step timing and Security beside the Reviewer, after the golden record:
+#     a `verdict_recorded` event carries `duration_seconds` in a payload it
+#     did not have, each history entry of `relay status --json` carries
+#     `duration_seconds`, and the status carries two more keys. The walk
+#     starts no role under --auto, so both new keys are empty. They are
+#     compared on their own below and left out of the comparison.
+TIMING_STATUS_KEYS = {"phase_seconds", "parallel_gates"}
+
+
+def _without_the_step_timing(event: dict) -> dict:
+    """The event as the golden record holds it: a `verdict_recorded` with
+    no payload. Any other payload on one fails the comparison."""
+    if (event["event_type"] == db.EVENT_VERDICT_RECORDED
+            and set(event.get("payload") or {}) == {"duration_seconds"}):
+        assert isinstance(event["payload"]["duration_seconds"], int)
+        return {key: value for key, value in event.items() if key != "payload"}
+    return event
+
+
 def _without_the_sizing_upgrade(action: dict) -> tuple[list[dict], dict]:
-    """The action's events with no `risk_hint`, and its status without the four sizing keys."""
-    events = [event for event in action["events"] if event["event_type"] != db.EVENT_RISK_HINT]
-    status = {key: value for key, value in action["status"].items() if key not in SIZING_STATUS_KEYS}
+    """The action's events with no `risk_hint` and no step timing, and its
+    status without the four sizing keys and the timing keys."""
+    events = [_without_the_step_timing(event) for event in action["events"]
+              if event["event_type"] != db.EVENT_RISK_HINT]
+    assert action["status"]["parallel_gates"] == []
+    assert set(action["status"]["phase_seconds"]) <= {entry["phase"]
+                                                      for entry in action["status"]["history"]}
+    status = {key: value for key, value in action["status"].items()
+              if key not in SIZING_STATUS_KEYS | TIMING_STATUS_KEYS}
+    status["history"] = [{key: value for key, value in entry.items() if key != "duration_seconds"}
+                         for entry in status["history"]]
     return events, status
 
 
@@ -113,11 +140,15 @@ def test_the_walk_matches_the_golden_record_except_the_listed_changes(tmp_path, 
         events, status = _without_the_sizing_upgrade(now)
         hints = [event for event in now["events"] if event["event_type"] == db.EVENT_RISK_HINT]
         assert len(hints) == (1 if _a_builder_reported_ready(now) else 0), name
-        assert set(now["status"]) - set(status) == SIZING_STATUS_KEYS, name
+        assert set(now["status"]) - set(status) == SIZING_STATUS_KEYS | TIMING_STATUS_KEYS, name
         assert now["steps"] == then["steps"], name
         assert now["retries"] == then["retries"], name
-        assert status == then["status"], name
-        assert now["gate_check"] == then["gate_check"], name
+        # The golden walk predates origin tags. Its reports keep their original routes.
+        expected_status = {**then["status"], "schema_version": 5, "reroutes": [],
+                           "history": [{**entry, "routed_as": None}
+                                       for entry in then["status"]["history"]]}
+        assert status == expected_status, name
+        assert now["gate_check"] == {**then["gate_check"], "schema_version": 5}, name
         assert now["run_yaml"] == _expected_run_yaml(then), name
         assert now["dispatched"] == then["dispatched"], name
         assert events == _expected_events(then), name

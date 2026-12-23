@@ -1,5 +1,6 @@
-"""YAML a branch or a role can write to stall or break a reader of it, for
-the tests of every place Relay reads YAML it did not write."""
+"""YAML a branch or a role can write to stall or break a reader of it, as
+Security wrote it (24-security.md, findings 1 and 2), for the tests of
+every place Relay reads YAML it did not write."""
 
 import pytest
 import yaml

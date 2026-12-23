@@ -14,7 +14,6 @@ strings, and file names only, never a path.
 
 import re
 from datetime import datetime, timezone
-from pathlib import Path
 
 import agents
 import report_reader
@@ -29,13 +28,13 @@ from routing import (
     GATE_BLOCKED, GATE_DEPLOY_APPROVAL, GATE_DEPLOY_FLAG_MISSING,
     GATE_FIX_ROUNDS, GATE_OWNER_DECISION, GATE_RETRY_LIMIT, GATE_RISK_UNANSWERED,
 )
-from run_state import _is_agent_artifact
+# The safe report readers live in run_state, below read_api, which reads
+# the same files to route; they are named here as they always were.
+from run_state import read_report_file as _read_report_file, read_task_file  # noqa: F401
 
 # A task id reaches the file system as a folder name, so only these
 # characters are ever looked up. `relay card` and `relay show` check an id against it.
 TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
-# A report's recorded file name: two digits, then a plain name ending .md.
-_REPORT_NAME = re.compile(r"[0-9]{2}[A-Za-z0-9._-]*\.md")
 MAX_REPORT_BYTES = report_reader.MAX_REPORT_BYTES
 
 # ---------------------------------------------------------------------------
@@ -104,6 +103,9 @@ CAPPED_NOT_CONFIRMED = ("Security marked this verdict as capped. The board canno
                         "the report that it found nothing to fix. Read the report.")
 
 SEVERITY_TITLES = {"high": "High", "medium": "Medium", "low": "Low"}
+# The findings a role tagged as already on the base, at the gate its report
+# was routed past them to.
+REROUTED_TITLE = "Already on the base (recorded by Relay, not accepted by you)"
 NOT_RATED_TITLE = "Not rated"
 WRITTEN_BEFORE_RATING = "This report was written before findings were rated."
 FINDINGS_ARE_BELOW = WRITTEN_BEFORE_RATING + " Its findings are in the report below."
@@ -238,45 +240,6 @@ def row_line(row: dict, now: datetime) -> str:
     closed = "Abandoned" if row["status"] == "abandoned" else "Done"
     updated = _when(row["updated"], now)
     return f"{closed} {updated['short']}" if updated else f"{closed}, date not recorded"
-
-
-# ---------------------------------------------------------------------------
-# Reading a report file safely
-# ---------------------------------------------------------------------------
-
-def _read_report_file(task_dir: Path, name) -> tuple[str | None, bool]:
-    """A report's text, as (text, too_large). The name comes from the
-    ledger, which is still not trusted with the file system: it must be a
-    bare artifact file name, and the file a regular one (no link) sitting
-    directly in the task folder. Anything else reads as no report.
-
-    Bytes that are not UTF-8 are shown as replacement marks, not refused."""
-    if not isinstance(name, str) or not _REPORT_NAME.fullmatch(name):
-        return None, False
-    try:
-        if not _is_agent_artifact(task_dir / name):
-            return None, False
-    except (OSError, ValueError):
-        return None, False
-    return read_task_file(task_dir, name)
-
-
-def read_task_file(task_dir: Path, name: str) -> tuple[str | None, bool]:
-    """A file directly in the task folder, by a name already checked, as
-    (text, too_large): a regular file only, never a link, up to 1 MB."""
-    candidate = task_dir / name
-    try:
-        if candidate.is_symlink() or not candidate.is_file():
-            return None, False
-        if candidate.resolve(strict=True).parent != task_dir.resolve(strict=True):
-            return None, False
-        with open(candidate, "rb") as report_file:
-            content = report_file.read(MAX_REPORT_BYTES + 1)
-    except (OSError, ValueError):
-        return None, False
-    if len(content) > MAX_REPORT_BYTES:
-        return None, True
-    return content.decode("utf-8", errors="replace"), False
 
 
 def _too_large(name: str) -> str:
@@ -416,24 +379,49 @@ def _section_blocks(report: dict, section: dict) -> list[dict]:
     return report["blocks"][section["first"] + 1:section["last"] + 1]
 
 
-def _gate_findings(latest: dict | None, read: dict | None) -> dict:
-    """Findings for the gate view: rated ones by severity, highest first;
-    everything else under "Not rated", as written. Old prose is never
-    split into rows or counted. `read` is what _Reports.get gave for the
-    gate's report."""
+def _rerouted_group(reroute: dict) -> dict:
+    """The findings Relay recorded from the role's tag as already on the
+    base, each with its severity, under a title that says nobody accepted
+    them."""
+    items = [{"number": item.get("number"),
+              "statement": f"{item.get('severity')}: {item.get('text')}",
+              "place": PLACE_NOT_GIVEN}
+             for item in reroute["logged"]]
+    return {"severity": None, "title": REROUTED_TITLE, "count": len(items), "items": items}
+
+
+def _finding_item(finding: dict) -> dict:
+    """One rated finding for the gate view; `origin` only where the role
+    tagged one."""
+    item = {"number": finding["number"], "statement": finding["statement"],
+            "place": finding["place"] or PLACE_NOT_GIVEN}
+    if "origin" in finding:
+        item["origin"] = finding["origin"]
+    return item
+
+
+def _gate_findings(latest: dict | None, read: dict | None, reroute: dict | None = None) -> dict:
+    """Findings for the gate view: rated ones by severity, highest first,
+    each with its origin where the role tagged one; those a reroute
+    recorded as already on the base under their own title; everything else
+    under "Not rated", as written. Old prose is never split into rows or
+    counted. `read` is what _Reports.get gave for the gate's report, and
+    `reroute` the gate's reroute, if any."""
     if read is None:
         return {"groups": [], "not_rated": None, "empty_message": NO_REPORTS}
     if read["too_large"]:
         return {"groups": [], "not_rated": None, "empty_message": _too_large(latest["artifact"])}
     phase, report = latest["phase"], read["report"]
+    logged = {item.get("number") for item in (reroute or {}).get("logged") or []}
     groups = []
     for severity in report_reader.SEVERITIES:
-        items = [{"number": finding["number"], "statement": finding["statement"],
-                  "place": finding["place"] or PLACE_NOT_GIVEN}
-                 for finding in report["findings"] if finding["severity"] == severity]
+        items = [_finding_item(finding) for finding in report["findings"]
+                 if finding["severity"] == severity and finding["number"] not in logged]
         if items:
             groups.append({"severity": severity, "title": SEVERITY_TITLES[severity],
                            "count": len(items), "items": items})
+    if logged:
+        groups.append(_rerouted_group(reroute))
 
     not_rated = None
     if report["unreadable_rows"]:
@@ -547,7 +535,8 @@ def _view(status: dict, gate_read: dict | None, now: datetime) -> dict:
         return _time_limit_view(status)
     ruling = gate.get("arbiter")
     capped = latest is not None and _is_capped(latest, gate_report)
-    findings = _arbiter_findings(ruling) if ruling else _gate_findings(latest, gate_read)
+    findings = (_arbiter_findings(ruling) if ruling
+                else _gate_findings(latest, gate_read, gate.get("reroute")))
     return {"waiting": True,
             "headline": _gate_headline(latest, gate_report),
             "ask": _ask(gate, status["retries"], status.get("arbiter_rulings")),

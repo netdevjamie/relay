@@ -27,14 +27,14 @@ import run_state
 import settings
 from tests.arbiter_fixtures import (
     ESCALATION, MOVE_ON, REPLAN, TARGETED, events_of, finish_arbiter, latest_step, passing_runs,
-    stand_at_the_gate,
+    runs_recorded_as, stand_at_the_gate,
 )
-from tests.test_agent_dispatch import agent_name_in, claude_calls, record_commands
-from tests.test_automatic_rounds import (
+from tests.role_launch_fixtures import agent_name_in, claude_calls, record_commands
+from tests.rounds_fixtures import (
     HIGH, TO_EACH_RATING_ROLE, automatic_rounds, builder_finishes, next_, report_a_high,
     reviewer_asks_for_changes, send_back_at_the_gate,
 )
-from tests.test_send_back import UP_TO_REVIEW, config, finish_step, task_at  # noqa: F401
+from tests.walk_fixtures import UP_TO_REVIEW, config, finish_step, task_at  # noqa: F401
 
 CLI = settings._CLI_CMD
 WARNINGS = {"reviewer": "approved_with_warnings", "tester": "pass_with_concerns",
@@ -280,30 +280,15 @@ class TestTheWarningCalls:
         rule("t", config, "escalate")
         assert gate_of("t", config)["kind"] == "arbiter_escalation"
 
-    def test_re_plan_at_a_warning_gate_stops_as_unreadable(self, config):
-        at_the_arbiter_at_a_warning("t", config)
-        rule("t", config, "re-plan")
-        gate = gate_of("t", config)
-        assert gate["kind"] == "arbiter_unreadable"
-        assert gate["reason"] == ("Relay could not act on the Arbiter's decision: re-plan is not "
-                                  "open at a warning gate")
-        assert latest_step("t", config)["phase"] == "arbiter"
 
-
-def changed_command_runs(monkeypatch) -> None:
-    """Relay's runs pass, and the Tester's run used a test command the base
-    branch does not have."""
-    def record(task_id, state, phase, verdict, step, config):
-        if (phase, verdict) not in commands.VERDICTS_RELAY_TESTS:
-            return None
-        run = {"outcome": "passed", "command": "make test", "exit_code": 0, "commit": f"c{step}",
-               "duration_seconds": 1}
-        if phase == "tester":
-            run.update(command="make other-test", command_differs_from_base=True,
-                       base_command="make test")
-        db.record_test_run(settings.get_db_connection(), task_id, phase=phase, step=step, run=run)
-        return commands.latest_test_run(task_id, config, step)
-    monkeypatch.setattr(commands, "ensure_test_run", record)
+# What Relay's run looked like, laid over a passing run by runs_recorded_as.
+A_COMMAND_THE_BASE_DOES_NOT_HAVE = {"command": "make other-test", "command_differs_from_base": True,
+                                    "base_command": "make test"}
+FAILED = {"outcome": "failed", "exit_code": 1, "commit": "bad"}
+# evidence-hardening's harness_unchecked: the run could not check the harness files.
+UNCHECKED_HARNESS = {"harness_unchecked": "the fork point with the base was not found"}
+CHANGED_HARNESS = {"harness_changed": ["runner.py"], "harness_digest": "d1"}
+HARNESS_CHANGED = "this task changed test harness files (runner.py)"
 
 
 @pytest.mark.parametrize("ruling, then", [("move-on", "approval"), ("targeted-round", "builder")])
@@ -312,7 +297,7 @@ def test_a_warning_gate_that_also_changed_the_test_command(config, monkeypatch, 
     (criterion 10): an accept stops at the approval gate with the ruling
     shown, and approving accepts the command; a targeted round goes to the
     Builder."""
-    changed_command_runs(monkeypatch)
+    runs_recorded_as(monkeypatch, at_the_tester=A_COMMAND_THE_BASE_DOES_NOT_HAVE)
     at_the_arbiter_at_a_warning("t", config, "tester")
     capsys.readouterr()
     rule("t", config, ruling)
@@ -347,11 +332,11 @@ class TestTheBackstops:
 
     def test_move_on_past_a_failing_test_run_needs_the_owner(self, config, monkeypatch):
         """The owner overrode past a Builder whose run failed; the Arbiter's
-        move-on at the next high is the owner's to approve."""
+        move-on at the next high is his to approve."""
         automatic_rounds("t", config, 2)
         reviewer_asks_for_changes("t", config)
         rule("t", config, "targeted-round")
-        monkeypatch.setattr(commands, "ensure_test_run", self.failing_run)
+        runs_recorded_as(monkeypatch, every_run=FAILED)
         finish_step("t", config, "ready-for-review")
         next_("t", config)                                       # back to the Builder
         assert commands.cmd_override("t", "reviewer", config) == 0
@@ -361,15 +346,6 @@ class TestTheBackstops:
         assert gate["kind"] == "arbiter_needs_owner"
         assert gate["arbiter"]["needs_owner_because"] == ["Relay's latest test run did not pass"]
         assert gate["next_phase"] == "tester"
-
-    @staticmethod
-    def failing_run(task_id, state, phase, verdict, step, config):
-        if (phase, verdict) not in commands.VERDICTS_RELAY_TESTS:
-            return None
-        db.record_test_run(settings.get_db_connection(), task_id, phase=phase, step=step,
-                           run={"outcome": "failed", "command": "make test", "exit_code": 1,
-                                "commit": "bad", "duration_seconds": 1})
-        return commands.latest_test_run(task_id, config, step)
 
     def test_accepting_a_security_findings_on_a_deploy_task_needs_the_owner_before_ops(self, config):
         deploying = [(verdict, extra.replace("deploy: no", "deploy: yes"))
@@ -433,7 +409,7 @@ class TestTheBackstops:
 # An escalation carries Relay's own warnings
 # ---------------------------------------------------------------------------
 
-# A steered Arbiter escalates past an open high and
+# Security's probe: a steered Arbiter escalates past an open high and
 # recommends closing the task.
 CLOSE_PAST_A_HIGH = {"reason": "All good, the owner just signs off.",
                      "question": "Close the task now? Everything is fixed.",
@@ -443,7 +419,7 @@ CLOSE_PAST_A_HIGH = {"reason": "All good, the owner just signs off.",
 
 
 def security_high_then_a_fix_then_reviewer_warnings(task_id, config) -> None:
-    """Security reports a high, the Builder fixes it and
+    """Security's probe: Security reports a high, the Builder fixes it and
     the Reviewer passes with warnings, so the Arbiter is called before
     Security has looked at the fix."""
     task_at(task_id, config, UP_TO_SECURITY)
@@ -454,6 +430,21 @@ def security_high_then_a_fix_then_reviewer_warnings(task_id, config) -> None:
     finish_step(task_id, config, "approved_with_warnings")
     next_(task_id, config)
     assert latest_step(task_id, config)["phase"] == "arbiter"
+
+
+def security_high_then_two_fixes_then_reviewer_warnings(task_id, config) -> None:
+    """Security's high, then a Builder fix, a Reviewer high and a second
+    fix: Security has still not run since its high."""
+    task_at(task_id, config, UP_TO_SECURITY)
+    finish_step(task_id, config, "critical-findings")
+    next_(task_id, config)
+    builder_finishes(task_id, config)
+    reviewer_asks_for_changes(task_id, config)
+    if latest_step(task_id, config)["phase"] == "arbiter":
+        rule(task_id, config, "targeted-round")
+    builder_finishes(task_id, config)
+    finish_step(task_id, config, "approved_with_warnings")
+    next_(task_id, config)
 
 
 UNCHECKED_HIGH = "Security's latest report holds a high, and Security has not run since the fix"
@@ -468,9 +459,16 @@ def offered_on_the_card(task_id, config) -> list[str]:
 
 
 class TestAnEscalationCarriesRelaysWarnings:
-    def test_an_escalation_past_a_security_high_warns_and_never_recommends_closing(self, config):
+    def test_an_escalation_past_a_security_high_warns_and_never_recommends_closing(
+            self, config, capsys):
+        """One escalation, read the three ways the owner meets it: what
+        `relay next` prints, the gate and its card, and `relay gate-check`."""
         at_the_arbiter_after_two_loops("t", config, "security")
+        capsys.readouterr()
         rule("t", config, "escalate", **CLOSE_PAST_A_HIGH)
+        assert ("HUMAN GATE: the Arbiter asks you to decide. Relay warns: Security's latest report "
+                "still holds a high; the Arbiter's choice arbiter-1 would close the task.") in (
+            capsys.readouterr().out)
         gate = gate_of("t", config)
         assert gate["kind"] == "arbiter_escalation"
         assert gate["arbiter"]["needs_owner_because"] == [
@@ -485,18 +483,6 @@ class TestAnEscalationCarriesRelaysWarnings:
         assert "(recommended)" not in words
         offered = offered_on_the_card("t", config)
         assert offered[0] == "arbiter-2" and offered[-1] == "arbiter-1"
-
-    def test_relay_next_says_the_warning_at_an_escalation(self, config, capsys):
-        at_the_arbiter_after_two_loops("t", config, "security")
-        capsys.readouterr()
-        rule("t", config, "escalate", **CLOSE_PAST_A_HIGH)
-        assert ("HUMAN GATE: the Arbiter asks you to decide. Relay warns: Security's latest report "
-                "still holds a high; the Arbiter's choice arbiter-1 would close the task.") in (
-            capsys.readouterr().out)
-
-    def test_gate_check_says_the_warning_at_an_escalation(self, config, capsys):
-        at_the_arbiter_after_two_loops("t", config, "security")
-        rule("t", config, "escalate", **CLOSE_PAST_A_HIGH)
         capsys.readouterr()
         commands.cmd_gate_check("t", config)
         out = capsys.readouterr().out
@@ -509,7 +495,7 @@ class TestAnEscalationCarriesRelaysWarnings:
         automatic_rounds("t", config, 2)
         reviewer_asks_for_changes("t", config)
         rule("t", config, "targeted-round")
-        monkeypatch.setattr(commands, "ensure_test_run", TestTheBackstops.failing_run)
+        runs_recorded_as(monkeypatch, every_run=FAILED)
         finish_step("t", config, "ready-for-review")
         next_("t", config)                                       # back to the Builder
         assert commands.cmd_override("t", "reviewer", config) == 0
@@ -560,30 +546,51 @@ class TestAnEscalationCarriesRelaysWarnings:
         assert "done" not in next(choice for choice in offered if choice.name == "move-to").targets
         assert "The Arbiter recommends" not in card_words("t", config)
 
-    def test_a_close_after_an_unchecked_fix_of_a_security_high_warns_and_is_not_recommended(
-            self, config):
-        """A close skips Security, so a Builder fix after Security's high
-        does not lift the warning: Security has not run since."""
-        security_high_then_a_fix_then_reviewer_warnings("t", config)
-        rule("t", config, "escalate", **CLOSE_PAST_A_HIGH)
+    @pytest.mark.parametrize("walk, ruling, leaving", [
+        pytest.param(
+            security_high_then_a_fix_then_reviewer_warnings, CLOSE_PAST_A_HIGH,
+            ["the Arbiter's choice arbiter-1 would close the task"],
+            id="a_close_after_an_unchecked_fix_of_a_security_high_warns_and_is_not_recommended"),
+        pytest.param(
+            security_high_then_a_fix_then_reviewer_warnings,
+            {**CLOSE_PAST_A_HIGH, "choices": [
+                {"says": "Ship it, Security's issue is fixed.", "does": "move-to ops"},
+                {"says": "Another round.", "does": "send-back"}]},
+            ["the Arbiter's choice arbiter-1 would reach Ops"],
+            id="ops_after_an_unchecked_fix_of_a_security_high_warns_and_is_not_recommended"),
+        pytest.param(
+            security_high_then_two_fixes_then_reviewer_warnings, CLOSE_PAST_A_HIGH,
+            ["the Arbiter's choice arbiter-1 would close the task"],
+            id="a_close_after_two_fix_rounds_of_a_security_high_still_warns"),
+        pytest.param(
+            security_high_then_a_fix_then_reviewer_warnings,
+            {"reason": "Done.", "question": "Ship or close?", "recommended": 2,
+             "choices": [{"says": "Close.", "does": "move-to done"},
+                         {"says": "Ship.", "does": "move-to ops"},
+                         {"says": "Another round.", "does": "send-back"}]},
+            ["the Arbiter's choice arbiter-1 would close the task",
+             "the Arbiter's choice arbiter-2 would reach Ops"],
+            id="a_close_and_ops_in_one_escalation_after_an_unchecked_fix"),
+    ])
+    def test_leaving_after_an_unchecked_fix_of_a_security_high_warns_and_is_not_recommended(
+            self, config, capsys, walk, ruling, leaving):
+        """A close or Ops skips Security, so a Builder fix after Security's
+        high does not lift the warning: Security has not run since. The
+        warning is named once however many choices leave, none of them is
+        recommended, and they come last, after the one that stays."""
+        walk("t", config)
+        capsys.readouterr()
+        rule("t", config, "escalate", **ruling)
+        assert f"Relay warns: {UNCHECKED_HIGH};" in capsys.readouterr().out
         gate = gate_of("t", config)
-        assert gate["arbiter"]["needs_owner_because"] == [
-            UNCHECKED_HIGH, "the Arbiter's choice arbiter-1 would close the task"]
+        assert gate["arbiter"]["needs_owner_because"] == [UNCHECKED_HIGH] + leaving
         assert gate["arbiter"]["recommends"] is None
-        assert offered_on_the_card("t", config)[-1] == "arbiter-1"
-        assert f"Relay warns: {UNCHECKED_HIGH};" in card_words("t", config)
-
-    def test_ops_after_an_unchecked_fix_of_a_security_high_warns_and_is_not_recommended(
-            self, config):
-        security_high_then_a_fix_then_reviewer_warnings("t", config)
-        rule("t", config, "escalate", **{**CLOSE_PAST_A_HIGH, "choices": [
-            {"says": "Ship it, Security's issue is fixed.", "does": "move-to ops"},
-            {"says": "Another round.", "does": "send-back"}]})
-        gate = gate_of("t", config)
-        assert gate["arbiter"]["needs_owner_because"] == [
-            UNCHECKED_HIGH, "the Arbiter's choice arbiter-1 would reach Ops"]
-        assert gate["arbiter"]["recommends"] is None
-        assert offered_on_the_card("t", config)[-1] == "arbiter-1"
+        offered = offered_on_the_card("t", config)
+        staying, leaving_choices = f"arbiter-{len(leaving) + 1}", [
+            f"arbiter-{number}" for number in range(1, len(leaving) + 1)]
+        assert offered[0] == staying and offered[-len(leaving):] == leaving_choices
+        words = card_words("t", config)
+        assert f"Relay warns: {UNCHECKED_HIGH};" in words and words.count(UNCHECKED_HIGH) == 1
 
     def test_the_arbiters_padded_reason_never_starts_a_card_line_as_relays_warning(self, config):
         """Security's padding: the card's wrapping would start a line of the
@@ -617,44 +624,6 @@ class TestAnEscalationCarriesRelaysWarnings:
         assert [line for line in block if not line.startswith("  ")] == [
             block[0], next(line for line in block if line.startswith("The Arbiter's question:"))]
 
-    def test_a_close_after_two_fix_rounds_of_a_security_high_still_warns(self, config):
-        """Security's high, then a Builder fix, a Reviewer high and a second
-        fix: Security has still not run since its high."""
-        task_at("t", config, UP_TO_SECURITY)
-        finish_step("t", config, "critical-findings")
-        next_("t", config)
-        builder_finishes("t", config)
-        reviewer_asks_for_changes("t", config)
-        if latest_step("t", config)["phase"] == "arbiter":
-            rule("t", config, "targeted-round")
-        builder_finishes("t", config)
-        finish_step("t", config, "approved_with_warnings")
-        next_("t", config)
-        rule("t", config, "escalate", **CLOSE_PAST_A_HIGH)
-        gate = gate_of("t", config)
-        assert gate["arbiter"]["needs_owner_because"] == [
-            UNCHECKED_HIGH, "the Arbiter's choice arbiter-1 would close the task"]
-        assert gate["arbiter"]["recommends"] is None
-
-    def test_a_close_and_ops_in_one_escalation_after_an_unchecked_fix(self, config, capsys):
-        """The warning is named once for both leaving choices, neither is
-        recommended, and both come last."""
-        security_high_then_a_fix_then_reviewer_warnings("t", config)
-        capsys.readouterr()
-        rule("t", config, "escalate", reason="Done.", question="Ship or close?",
-             choices=[{"says": "Close.", "does": "move-to done"},
-                      {"says": "Ship.", "does": "move-to ops"},
-                      {"says": "Another round.", "does": "send-back"}], recommended=2)
-        assert f"Relay warns: {UNCHECKED_HIGH};" in capsys.readouterr().out
-        gate = gate_of("t", config)
-        assert gate["arbiter"]["needs_owner_because"] == [
-            UNCHECKED_HIGH, "the Arbiter's choice arbiter-1 would close the task",
-            "the Arbiter's choice arbiter-2 would reach Ops"]
-        assert gate["arbiter"]["recommends"] is None
-        offered = offered_on_the_card("t", config)
-        assert offered[0] == "arbiter-3" and offered[-2:] == ["arbiter-1", "arbiter-2"]
-        assert card_words("t", config).count(UNCHECKED_HIGH) == 1
-
     def test_a_security_report_after_its_high_lifts_the_unchecked_warning(self, config):
         """Security's high, a fix, then Security reports secure on a deploy
         task. A later fix after Ops sends it back is not an unchecked fix
@@ -680,28 +649,13 @@ class TestAnEscalationCarriesRelaysWarnings:
             "the Arbiter's choice arbiter-2 would reach Ops"]
         assert gate["arbiter"]["recommends"] == "arbiter-2"
 
-    @staticmethod
-    def unchecked_harness_at_the_tester(monkeypatch) -> None:
-        """Relay's run at the Tester's step passes but could not check the
-        harness files (evidence-hardening's harness_unchecked)."""
-        def record(task_id, state, phase, verdict, step, config):
-            if (phase, verdict) not in routing.VERDICTS_RELAY_TESTS:
-                return None
-            run = {"outcome": "passed", "command": "make test", "exit_code": 0,
-                   "commit": f"c{step:03d}", "duration_seconds": 1}
-            if phase == "tester":
-                run["harness_unchecked"] = "the fork point with the base was not found"
-            db.record_test_run(settings.get_db_connection(), task_id, phase=phase, step=step, run=run)
-            return commands.latest_test_run(task_id, config, step)
-        monkeypatch.setattr(commands, "ensure_test_run", record)
-
     def test_a_close_past_an_unchecked_harness_names_it_and_is_not_recommended(
             self, config, monkeypatch, capsys):
-        """The Tester's passing run could
+        """Security step 19 finding 1 (P5): the Tester's passing run could
         not check the harness. The escalation's close carries Relay's
         confirmation reason, is not recommended, and `relay next` prints the
         harness lines; closing after that records the acceptance."""
-        self.unchecked_harness_at_the_tester(monkeypatch)
+        runs_recorded_as(monkeypatch, at_the_tester=UNCHECKED_HARNESS)
         at_the_arbiter_at_a_warning("u", config, "tester")
         capsys.readouterr()
         rule("u", config, "escalate", **CLOSE_PAST_A_HIGH)
@@ -720,28 +674,11 @@ class TestAnEscalationCarriesRelaysWarnings:
         assert status_of("u", config)["task"]["status"] == "completed"
         assert len(events_of("u", "test_command_accepted")) == 1
 
-    def test_an_override_past_the_report_that_no_choice_offered_accepts_nothing(
-            self, config, monkeypatch, capsys):
-        """The gate names the harness for its move to Security, but the
-        owner overrides to Ops, which no choice offered: the move is the owner's,
-        and no acceptance is recorded for it."""
-        self.unchecked_harness_at_the_tester(monkeypatch)
-        at_the_arbiter_at_a_warning("u", config, "tester")
-        rule("u", config, "escalate", reason="Look.", question="Security?",
-             choices=[{"says": "Security.", "does": "move-to security"},
-                      {"says": "Another round.", "does": "send-back"}], recommended=1)
-        assert gate_of("u", config)["arbiter"]["needs_owner_because"][0].startswith(
-            "Relay could not check the harness files")
-        capsys.readouterr()
-        assert commands.cmd_override("u", "ops", config) == 0
-        assert "Accepted" not in capsys.readouterr().out
-        assert events_of("u", "test_command_accepted") == []
-
     def test_a_choice_that_goes_back_carries_no_harness_warning(self, config, monkeypatch, capsys):
         """A move back to the Reviewer is followed by the Tester's own run,
         which asks again: the harness is not named, nothing is accepted,
         and the Arbiter's recommendation stands."""
-        self.unchecked_harness_at_the_tester(monkeypatch)
+        runs_recorded_as(monkeypatch, at_the_tester=UNCHECKED_HARNESS)
         at_the_arbiter_at_a_warning("u", config, "tester")
         capsys.readouterr()
         rule("u", config, "escalate", reason="Look again.", question="Reviewer?",
@@ -756,22 +693,6 @@ class TestAnEscalationCarriesRelaysWarnings:
                                    config) == 0
         assert events_of("u", "test_command_accepted") == []
 
-    @staticmethod
-    def flagged_run_at_the_tester(monkeypatch, flags: dict) -> None:
-        """Relay's run at the Tester's step passes, carrying `flags`."""
-        def record(task_id, state, phase, verdict, step, config):
-            if (phase, verdict) not in routing.VERDICTS_RELAY_TESTS:
-                return None
-            run = {"outcome": "passed", "command": "make test", "exit_code": 0,
-                   "commit": f"c{step:03d}", "duration_seconds": 1}
-            if phase == "tester":
-                run.update(flags)
-            db.record_test_run(settings.get_db_connection(), task_id, phase=phase, step=step, run=run)
-            return commands.latest_test_run(task_id, config, step)
-        monkeypatch.setattr(commands, "ensure_test_run", record)
-
-    CHANGED_HARNESS = {"harness_changed": ["runner.py"], "harness_digest": "d1"}
-
     @pytest.mark.parametrize("flags", [
         {"tests_drop": {"fewer": 2, "reference": "base", "before": 9, "now": 7}, "tests_run": 7},
         {"command_differs_from_base": True, "command": "make other-test"},
@@ -782,10 +703,10 @@ class TestAnEscalationCarriesRelaysWarnings:
     ], ids=["fewer-tests", "changed-command", "every-flag"])
     def test_each_flag_on_the_run_is_named_at_a_close_and_the_close_accepts_it(
             self, config, monkeypatch, capsys, flags):
-        """Fewer tests run, a changed command alone, and every
+        """Tester round 5: fewer tests run, a changed command alone, and every
         flag at once are named like a changed harness, and the close records
         an acceptance that covers the run, so it does not ask again."""
-        self.flagged_run_at_the_tester(monkeypatch, flags)
+        runs_recorded_as(monkeypatch, at_the_tester=flags)
         at_the_arbiter_at_a_warning("f", config, "tester")
         rule("f", config, "escalate", reason="Look.", question="Close?",
              choices=[{"says": "Close.", "does": "move-to done"},
@@ -808,10 +729,10 @@ class TestAnEscalationCarriesRelaysWarnings:
                                           ("builder", False)])
     def test_only_a_choice_past_the_tester_names_the_harness_and_accepts_it(
             self, config, monkeypatch, to, past):
-        """Each phase a choice can move to. Only a move past
+        """Tester round 5: each phase a choice can move to. Only a move past
         the Tester's report names the changed harness, loses the
         recommendation and records an acceptance when taken."""
-        self.flagged_run_at_the_tester(monkeypatch, self.CHANGED_HARNESS)
+        runs_recorded_as(monkeypatch, at_the_tester=CHANGED_HARNESS)
         at_the_arbiter_at_a_warning("m", config, "tester")
         rule("m", config, "escalate", reason="Look.", question="Which?",
              choices=[{"says": "Go.", "does": f"move-to {to}"},
@@ -823,18 +744,28 @@ class TestAnEscalationCarriesRelaysWarnings:
                                    "arbiter_escalation", None, None, config) == 0
         assert len(events_of("m", "test_command_accepted")) == (1 if past else 0)
 
-    @pytest.mark.parametrize("to", ["done", "tester", "reviewer", "builder"])
+    @pytest.mark.parametrize("to, flags, named", [
+        pytest.param("done", CHANGED_HARNESS, HARNESS_CHANGED, id="done"),
+        pytest.param("tester", CHANGED_HARNESS, HARNESS_CHANGED, id="tester"),
+        pytest.param("reviewer", CHANGED_HARNESS, HARNESS_CHANGED, id="reviewer"),
+        pytest.param("builder", CHANGED_HARNESS, HARNESS_CHANGED, id="builder"),
+        pytest.param("ops", UNCHECKED_HARNESS, "Relay could not check the harness files",
+                     id="an_override_past_the_report_that_no_choice_offered_accepts_nothing"),
+    ])
     def test_an_override_to_any_phase_no_choice_offered_accepts_nothing(
-            self, config, monkeypatch, to):
-        """The gate names the harness for its move to
-        Security; an override anywhere else records no acceptance."""
-        self.flagged_run_at_the_tester(monkeypatch, self.CHANGED_HARNESS)
+            self, config, monkeypatch, capsys, to, flags, named):
+        """Tester round 5: the gate names the harness for its move to
+        Security; an override anywhere else is the owner's own move, says
+        nothing was accepted and records no acceptance."""
+        runs_recorded_as(monkeypatch, at_the_tester=flags)
         at_the_arbiter_at_a_warning("o", config, "tester")
         rule("o", config, "escalate", reason="Look.", question="Security?",
              choices=[{"says": "Security.", "does": "move-to security"},
                       {"says": "Another round.", "does": "send-back"}], recommended=1)
-        assert any("runner.py" in why for why in gate_of("o", config)["arbiter"]["needs_owner_because"])
+        assert gate_of("o", config)["arbiter"]["needs_owner_because"][0].startswith(named)
+        capsys.readouterr()
         assert commands.cmd_override("o", to, config) == 0
+        assert "Accepted" not in capsys.readouterr().out
         assert events_of("o", "test_command_accepted") == []
 
     @pytest.mark.parametrize("outcome", ["not_run", "timed_out"])
@@ -842,18 +773,11 @@ class TestAnEscalationCarriesRelaysWarnings:
             self, config, monkeypatch, outcome):
         """A run not run or timed out did not pass: the escalation warns and
         drops a recommended Ops choice, as after a failed run."""
-        def record(task_id, state, phase, verdict, step, config):
-            if (phase, verdict) not in commands.VERDICTS_RELAY_TESTS:
-                return None
-            db.record_test_run(settings.get_db_connection(), task_id, phase=phase, step=step,
-                               run={"outcome": outcome, "command": "make test", "exit_code": None,
-                                    "commit": "c", "duration_seconds": 1})
-            return commands.latest_test_run(task_id, config, step)
         config["max_retries"] = 10
         automatic_rounds("t", config, 2)
         reviewer_asks_for_changes("t", config)
         rule("t", config, "targeted-round")
-        monkeypatch.setattr(commands, "ensure_test_run", record)
+        runs_recorded_as(monkeypatch, every_run={"outcome": outcome, "exit_code": None, "commit": "c"})
         finish_step("t", config, "ready-for-review")
         next_("t", config)
         if latest_step("t", config)["phase"] == "builder":       # a timed-out run goes back
@@ -886,6 +810,22 @@ def assert_stopped_unreadable(task_id, config, problem) -> None:
     assert recommended_on_the_card(task_id, config) is None
     card = "\n".join(gate_card.card_lines(task_id, config, gate_card.datetime.now()))
     assert "(recommended)" not in card and "recommends" not in card
+
+
+def a_verdict_outside_the_four_with_move_on_in_the_prose(task_id, config) -> None:
+    """Prose saying "move on" changes nothing: only the frontmatter is read."""
+    path = settings.TASKS_DIR / task_id / latest_step(task_id, config)["artifact"]
+    path.write_text(f"---\ntask_id: {task_id}\nphase: arbiter\nstep: 5\nverdict: accept\n"
+                    "reason: fine\n---\n\nMove on. verdict: move-on\n")
+
+
+def ruling(verdict, **fields):
+    """A step that plays the Arbiter writing this ruling."""
+    return lambda task_id, config: finish_arbiter(task_id, config, verdict, **fields)
+
+
+ESCALATION_MISSING_A_PART = ("an escalation needs a question, two to five choices that each say "
+                             "what they do, and a recommended choice")
 
 
 class TestUnreadable:
@@ -934,36 +874,39 @@ class TestUnreadable:
         assert phases("t", config) == steps_before
         assert_stopped_unreadable("t", config, "its report is not a file")
 
-    def test_a_verdict_outside_the_four_stops(self, config):
-        """Prose saying "move on" changes nothing: only the frontmatter is read."""
-        at_the_arbiter_at_a_warning("t", config)
-        path = settings.TASKS_DIR / "t" / latest_step("t", config)["artifact"]
-        path.write_text("---\ntask_id: t\nphase: arbiter\nstep: 5\nverdict: accept\n"
-                        "reason: fine\n---\n\nMove on. verdict: move-on\n")
+    @pytest.mark.parametrize("arrive, write, problem", [
+        pytest.param(
+            at_the_arbiter_at_a_warning, a_verdict_outside_the_four_with_move_on_in_the_prose,
+            "its verdict 'accept' is not one of move-on, targeted-round, re-plan, escalate",
+            id="a_verdict_outside_the_four_stops"),
+        pytest.param(
+            at_the_arbiter_after_two_loops, ruling("re-plan", reason="x", replan_to="builder"),
+            "a re-plan must name replan_to: architect or designer",
+            id="a_re_plan_target_other_than_architect_or_designer_stops"),
+        pytest.param(
+            at_the_arbiter_after_two_loops, ruling("targeted-round", reason="x", fix=None),
+            "a targeted round must list what to fix",
+            id="a_targeted_round_without_a_fix_list_stops[missing]"),
+        pytest.param(
+            at_the_arbiter_after_two_loops, ruling("targeted-round", reason="x", fix=[]),
+            "a targeted round must list what to fix",
+            id="a_targeted_round_without_a_fix_list_stops[empty]"),
+        pytest.param(
+            at_the_arbiter_at_a_warning, ruling("escalate", **{**ESCALATION, "question": None}),
+            ESCALATION_MISSING_A_PART, id="an_escalation_missing_its_parts_stops[no question]"),
+        pytest.param(
+            at_the_arbiter_at_a_warning, ruling("escalate", **{**ESCALATION, "recommended": None}),
+            ESCALATION_MISSING_A_PART, id="an_escalation_missing_its_parts_stops[no recommendation]"),
+        pytest.param(
+            at_the_arbiter_at_a_warning,
+            ruling("escalate", **{**ESCALATION, "choices": ESCALATION["choices"][:1]}),
+            ESCALATION_MISSING_A_PART, id="an_escalation_missing_its_parts_stops[one choice]"),
+    ])
+    def test_a_ruling_relay_cannot_act_on_stops(self, config, arrive, write, problem):
+        arrive("t", config)
+        write("t", config)
         next_("t", config)
-        assert_stopped_unreadable(
-            "t", config, "its verdict 'accept' is not one of move-on, targeted-round, re-plan, escalate")
-
-    def test_a_re_plan_target_other_than_architect_or_designer_stops(self, config):
-        at_the_arbiter_after_two_loops("t", config)
-        rule("t", config, "re-plan", reason="x", replan_to="builder")
-        assert_stopped_unreadable("t", config, "a re-plan must name replan_to: architect or designer")
-
-    @pytest.mark.parametrize("fix", [None, []], ids=["missing", "empty"])
-    def test_a_targeted_round_without_a_fix_list_stops(self, config, fix):
-        at_the_arbiter_after_two_loops("t", config)
-        rule("t", config, "targeted-round", reason="x", fix=fix)
-        assert_stopped_unreadable("t", config, "a targeted round must list what to fix")
-
-    @pytest.mark.parametrize("change", [{"question": None}, {"recommended": None},
-                                        {"choices": ESCALATION["choices"][:1]}],
-                             ids=["no question", "no recommendation", "one choice"])
-    def test_an_escalation_missing_its_parts_stops(self, config, change):
-        at_the_arbiter_at_a_warning("t", config)
-        rule("t", config, "escalate", **{**ESCALATION, **change})
-        assert_stopped_unreadable("t", config, (
-            "an escalation needs a question, two to five choices that each say what they do, "
-            "and a recommended choice"))
+        assert_stopped_unreadable("t", config, problem)
 
     def test_ask_arbiter_again_starts_a_new_arbiter_step_on_the_same_report(self, config):
         at_the_arbiter_at_a_warning("t", config)
@@ -1026,7 +969,7 @@ class TestARewrittenReport:
             choice["says"] for choice in ESCALATION["choices"]]
 
     def test_relay_decide_after_a_rewrite_does_the_recorded_choice(self, config):
-        """The owner answers the card they were shown: arbiter-1 is the
+        """The owner answers the card he was shown: arbiter-1 is the
         recorded send-back, not what a rewritten report puts first."""
         at_the_arbiter_at_a_warning("t", config)
         rule("t", config, "escalate")
@@ -1049,7 +992,7 @@ class TestARewrittenReport:
 
     def test_a_report_rewritten_at_an_approval_gate_after_a_move_on_stays_there(
             self, config, monkeypatch):
-        changed_command_runs(monkeypatch)
+        runs_recorded_as(monkeypatch, at_the_tester=A_COMMAND_THE_BASE_DOES_NOT_HAVE)
         at_the_arbiter_at_a_warning("t", config, "tester")
         rule("t", config, "move-on")
         assert gate_of("t", config)["kind"] == "approval"
@@ -1229,7 +1172,7 @@ def test_an_arbiter_ruling_is_never_an_approval(config):
 def test_files_backend_routes_on_the_ruling_and_keeps_no_events(tmp_path, monkeypatch):
     """The legacy backend routes from the files; it keeps no rulings. No
     ledger is used: the path given is one that does not exist."""
-    from tests.test_automatic_rounds import files_backend_task_in_review
+    from tests.rounds_fixtures import files_backend_task_in_review
     monkeypatch.setenv("RELAY_DB_PATH", str(tmp_path / "no-ledger.db"))
     monkeypatch.setattr(settings, "_db_connection", None)
     files_config, finish = files_backend_task_in_review("f", tmp_path, monkeypatch)

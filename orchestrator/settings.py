@@ -13,11 +13,14 @@ import copy
 import os
 import sqlite3
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import awake
 import db
 import evidence
+import install_layout
+import running
 
 
 # ---------------------------------------------------------------------------
@@ -27,10 +30,21 @@ import evidence
 RELAY_HOME = Path(os.environ.get("RELAY_HOME", Path.home() / "Projects" / ".relay"))
 TASKS_DIR = RELAY_HOME / "tasks"
 AGENTS_DIR = RELAY_HOME / "agents"
-CONFIG_PATH = RELAY_HOME / "orchestrator" / "config.yaml"
+# The config is shared by every installed version. Before versioned
+# installs it sat inside the install's orchestrator/ folder; the first
+# versioned install moves it and leaves a link there. The old path is read
+# when the shared one is missing, so this code run against a home not yet
+# moved still finds the owner's settings.
+CONFIG_PATH = RELAY_HOME / install_layout.SHARED_CONFIG
+LEGACY_CONFIG_PATH = RELAY_HOME / install_layout.LEGACY_CONFIG
 REGISTRY_PATH = RELAY_HOME / "registry.yaml"
+# The folder this code runs from: an installed version under
+# RELAY_HOME/versions, or a checkout. Its own files (templates, the
+# requirements) are found here, never through the live link.
+VERSION_DIR = Path(__file__).resolve().parent.parent
+VERSION_ID = install_layout.version_of_folder(VERSION_DIR)  # None in a checkout
 _CLI_CMD = "relay"  # how the owner runs a command
-_PIP_HINT = f"pip install -r {RELAY_HOME}/orchestrator/requirements.txt"
+_PIP_HINT = f"pip install -r {VERSION_DIR / 'orchestrator' / 'requirements.txt'}"
 
 # ---------------------------------------------------------------------------
 # YAML: requires PyYAML
@@ -69,16 +83,27 @@ DEFAULT_CONFIG = {
     # Automatic rounds in a row into one phase before Relay stops and asks.
     # A send-back or an override into the phase starts its count again.
     "max_retries": 3,
+    # Review loops on one plan before calling the Arbiter. None uses
+    # arbiter.REVIEW_LOOPS_BEFORE_THE_ARBITER (2). Set to 1 to cap auto loops.
+    "review_loops_before_arbiter": None,
+    # Which warning verdicts route to the Arbiter:
+    #   "all"           -> reviewer approved_with_warnings, tester pass_with_concerns, security findings
+    #   "security_only" -> only security findings; reviewer/tester warnings advance unless gated in human_gates
+    "arbiter_on_warnings": "all",
     "auto_invoke": False,
     "model": None,  # use default
     "effort": None,  # use Claude's own default
+    # Context percentage (1-100) passed to Claude Code via CLAUDE_AUTOCOMPACT_PCT_OVERRIDE.
+    "autocompact_pct": None,
     # How long a role started under --auto may run before Relay stops it.
     "agent_timeout_seconds": DEFAULT_AGENT_TIMEOUT_SECONDS,
+    "parallel_gates": True,  # under --auto, Security runs beside the Reviewer on a risky task
     # Per-role model, effort, timeout_seconds and permission_mode (agents.launch_settings).
     "roles": {},
     # "files" | "sqlite". config.example.yaml sets sqlite for a new install. The
-    # default stays files so an older config.yaml without the key, which
-    # setup.sh never replaces, keeps the backend its tasks are on.
+    # default stays files so an older config.yaml without the key, which an
+    # install never replaces (it is the shared RELAY_HOME/config.yaml), keeps
+    # the backend its tasks are on.
     "persistence_backend": "files",
     "test_timeout_seconds": evidence.DEFAULT_TIMEOUT_SECONDS,  # Relay's own test runs
     "keep_awake_seconds": awake.DEFAULT_SECONDS,  # hold the Mac awake per phase; 0 = never
@@ -95,8 +120,9 @@ def load_config() -> dict:
     # Python: deepcopy copies nested dicts too. A plain dict(...) copy would share
     #   the inner dicts, so editing the copy would edit the defaults.
     config = copy.deepcopy(DEFAULT_CONFIG)
-    if CONFIG_PATH.exists():
-        with open(CONFIG_PATH) as f:
+    path = CONFIG_PATH if CONFIG_PATH.exists() else LEGACY_CONFIG_PATH
+    if path.exists():
+        with open(path) as f:
             user_config = load_yaml(f.read())
         # Shallow merge
         for k, v in user_config.items():
@@ -127,7 +153,7 @@ def _sqlite_enabled(config: dict) -> bool:
 
 
 def _db_path() -> Path:
-    return Path(os.environ.get("RELAY_DB_PATH", str(RELAY_HOME / "relay.db")))
+    return install_layout.ledger_path(RELAY_HOME)
 
 
 def get_db_connection():
@@ -141,7 +167,7 @@ def get_db_connection():
     """
     global _db_connection
     if _db_connection is None:
-        db.configure(VALID_PHASES, VALID_VERDICTS, VALID_STATUSES)
+        configure_ledger()
         _db_connection = db.connect_existing(_db_path())
     return _db_connection
 
@@ -151,8 +177,28 @@ def use_read_only_ledger():
     this first, so a reader cannot write even by mistake: SQLite refuses.
     Same fail-closed checks as get_db_connection()."""
     global _db_connection
-    db.configure(VALID_PHASES, VALID_VERDICTS, VALID_STATUSES)
+    configure_ledger()
     _db_connection = db.connect_existing(_db_path(), read_only=True)
+
+
+def configure_ledger() -> None:
+    """Hand db.py the enums it checks, and what holds a ledger upgrade
+    back: a `relay` process still running on another version, or a step
+    handed out in the last two hours with no report yet (running.py). An
+    upgrade that runs is announced on stderr, so `--json` output stays
+    JSON."""
+    db.configure(VALID_PHASES, VALID_VERDICTS, VALID_STATUSES)
+    db.set_upgrade_policy(hold=_what_holds_the_upgrade, notice=_print_upgrade_notice)
+
+
+def _what_holds_the_upgrade(conn: sqlite3.Connection) -> list[str]:
+    return running.what_holds_the_upgrade(RELAY_HOME, conn, TASKS_DIR, datetime.now(timezone.utc),
+                                          own_version=VERSION_ID)
+
+
+def _print_upgrade_notice(found: int, latest: int, backup: Path) -> None:
+    print(f"Relay upgraded the ledger from version {found} to {latest}. "
+          f"The backup taken first is at {backup}.", file=sys.stderr)
 
 
 def close_ledger():

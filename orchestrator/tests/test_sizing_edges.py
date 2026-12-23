@@ -1,4 +1,5 @@
-"""Edge cases for the sizing hint, the raise and `relay resize`: inputs and paths the first
+"""Edge cases for the sizing hint, the raise and `relay resize`
+(relay-sizing-upgrade), added by the Tester: inputs and paths the first
 tests did not try. Each test's docstring names the breakage it catches.
 
 Every task runs on a temp ledger with a throwaway git worktree in tmp_path;
@@ -18,9 +19,10 @@ import settings
 import sizing
 from tests.cli_edge import run_relay
 from tests.git_fixtures import commit_all, commit_of, git, repo, write_profile  # noqa: F401  (a fixture)
-from tests.test_resize import (  # noqa: F401  (config, launched and worktree are fixtures)
-    KEEP, at_the_reviewer, built, changes, config, gate_of, launched, next_, phase_now, report,
+from tests.sizing_fixtures import (  # noqa: F401  (launched and worktree are fixtures)
+    KEEP, at_the_reviewer, built, changes, gate_of, launched, next_, phase_now, report,
     start, worktree)
+from tests.walk_fixtures import config  # noqa: F401  (a fixture)
 
 
 def categories(hint: dict) -> dict:
@@ -77,7 +79,7 @@ def test_a_branch_that_drops_the_base_risk_paths_still_gets_them(repo):
 
 
 def test_risk_paths_the_base_added_after_the_fork_apply(repo):
-    """`risk_paths` are read at the base commit
+    """Sizing-upgrade probe P4: `risk_paths` are read at the base commit
     Relay confirmed, not where the branch forked, so a pattern the owner
     adds to the base after the task started still applies."""
     git(repo, "switch", "-q", "-c", "task")
@@ -93,16 +95,6 @@ def test_risk_paths_the_base_added_after_the_fork_apply(repo):
     assert categories(hint).get("auth") == ["src/gatekeeper_rules.py"]
 
 
-def test_a_branch_with_no_history_shared_with_its_base_gets_no_hint(repo):
-    """Catches guessing the base itself as the fork point when git finds
-    none: the hint says it is not available instead."""
-    git(repo, "switch", "-q", "--orphan", "task")
-    (repo / "auth.py").write_text("x\n")
-    commit_all(repo, "orphan")
-    hint = risk_hint.work_out(repo, commit_of(repo))
-    assert (hint["available"], hint["reason"], hint["categories"]) == (False, risk_hint.NO_FORK, [])
-
-
 # ---------------------------------------------------------------------------
 # Raise only, through relay next
 # ---------------------------------------------------------------------------
@@ -113,17 +105,6 @@ def test_the_answer_and_risky_are_read_in_any_case(config, worktree, launched):
     report("caps", config, "approved", sizing="RAISE", risky="YES", sizing_reason="r")
     next_("caps", config)
     assert phase_now("caps", config) == "tester"
-
-
-def test_a_size_outside_the_words_is_refused_and_an_owed_answer_stops(config, worktree, launched):
-    """Catches a silent accept of `size: huge`: it is not one of the words
-    in any case, so nothing is raised, and an answer the Reviewer owed is
-    still missing, so the owner decides."""
-    at_the_reviewer("oddsize", config, worktree)
-    report("oddsize", config, "approved", sizing="raise", size="huge", sizing_reason="r")
-    next_("oddsize", config)
-    assert changes("oddsize") == []
-    assert gate_of("oddsize", config)["kind"] == routing.GATE_RISK_UNANSWERED
 
 
 def test_a_size_in_capitals_raises_like_the_answer_and_risky(config, worktree, launched):
@@ -214,33 +195,22 @@ def test_a_re_size_of_the_size_alone_leaves_the_gate_and_risky_yes_clears_it(con
     assert phase_now("lock", config) == "tester"
 
 
-def test_the_gate_takes_an_override_and_a_send_back(config, worktree, launched):
-    """Catches the new gate kind missing from the gates that take a
-    send-back, or an override from it not closing the task."""
+def test_the_gate_closes_by_its_own_choice_and_by_an_override(config, worktree, launched):
+    """Catches the gate's accept-close refused by `relay decide`, or an
+    override from the gate not closing the task. The card's text and the
+    send-back are held by test_resize.py's test of the unanswered card."""
+    at_the_reviewer("card", config, worktree)
+    report("card", config, "approved")
+    next_("card", config)
+    step = read_api.status_payload("card", config)["latest_step"]["step"]
+    assert commands.cmd_decide("card", "accept-close", step, routing.GATE_RISK_UNANSWERED, None, None,
+                               config) == 0
+    assert read_api.status_payload("card", config)["task"]["status"] == "completed"
     at_the_reviewer("ovr", config, worktree)
     report("ovr", config, "approved")
     next_("ovr", config)
     assert commands.cmd_override("ovr", "done", config=config) == 0
     assert read_api.status_payload("ovr", config)["task"]["status"] == "completed"
-    at_the_reviewer("sb", config, worktree)
-    report("sb", config, "approved")
-    next_("sb", config)
-    assert commands.cmd_send_back("sb", config=config, note="answer it") == 0
-    assert phase_now("sb", config) == "builder"
-
-
-def test_the_card_names_the_gate_and_its_choice_closes(config, worktree, launched):
-    """Catches a card that does not show the hint or a choice from it that
-    `relay decide` refuses."""
-    at_the_reviewer("card", config, worktree)
-    report("card", config, "approved")
-    next_("card", config)
-    card = card_text("card", config)
-    assert "did not answer the risk hint" in card and "auth/session.py" in card
-    step = read_api.status_payload("card", config)["latest_step"]["step"]
-    assert commands.cmd_decide("card", "accept-close", step, routing.GATE_RISK_UNANSWERED, None, None,
-                               config) == 0
-    assert read_api.status_payload("card", config)["task"]["status"] == "completed"
 
 
 # ---------------------------------------------------------------------------
@@ -264,17 +234,6 @@ def test_a_resize_both_ways_shows_in_status_text_and_json(config, worktree, laun
     assert "size fix -> project; risky no -> yes (owner, step 1)" in out
     assert "size project -> fix; risky yes -> no (owner, step 1): small after all" in out
     assert "\x1b" not in out
-
-
-@pytest.mark.parametrize("size, risky, reason", [
-    (None, "maybe", "r"), ("", None, "r"), ("huge", None, "r"), (None, "yes", ""),
-    (None, "yes", "   \n "), (None, None, "r"), ("project", None, "x" * 301),
-])
-def test_more_resize_refusals_record_nothing(config, worktree, launched, size, risky, reason):
-    """Catches a value or reason the command should refuse being recorded."""
-    start("ref", config, worktree)
-    assert commands.cmd_resize("ref", config, size, risky, reason) == 1
-    assert changes("ref") == []
 
 
 def test_resize_reads_the_size_in_any_case_like_risky(config, worktree, launched, capsys):

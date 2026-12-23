@@ -13,6 +13,6 @@ deploy_targets:
   - name: local-install
     platform: cli
     command: ./setup.sh
-    smoke: relay list && relay doctor && relay list --json
-    rollback: Restore only what the install writes, from the backup taken before it, by the steps under "Backup and rollback" in DEPLOYMENT.md. Never restore relay.db or tasks/, which would put back an older ledger.
-    rollback_cannot_undo: What the list "What the rollback does not put back or undo" under "Backup and rollback" in DEPLOYMENT.md names, among them a file the install added, packages added to the install's .venv, and a change made since the backup to any file in ~/.claude/agents. A change to the ledger schema needs its own rollback plan.
+    smoke: relay list && relay doctor && relay list --json && relay versions
+    rollback: relay rollback (back to the version before, or relay rollback <id> for a kept one), by the steps under "Rollback" in DEPLOYMENT.md. It is one switch of the live link; nothing is copied. Never restore relay.db or tasks/, which would put back an older ledger.
+    rollback_cannot_undo: What the list "What a rollback does not put back or undo" under "Rollback" in DEPLOYMENT.md names, among them the merge on main, reports roles wrote under the new text and a hand-changed role file the older version does not ship. A change to the ledger schema needs its own rollback plan.

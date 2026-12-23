@@ -21,10 +21,10 @@ import base_trust
 import db
 import run_state
 import settings
+from tests.base_trust_fixtures import (advance, base_events, finish_the_current_step, launched,  # noqa: F401
+                                       next_, remote, start)
 from tests.git_fixtures import git
-from tests.test_base_trust import (advance, base_events, finish_the_current_step, launched,  # noqa: F401
-                                   next_, remote, start)
-from tests.test_send_back import config  # noqa: F401  (a fixture)
+from tests.walk_fixtures import config  # noqa: F401  (a fixture)
 
 
 # ---------------------------------------------------------------------------

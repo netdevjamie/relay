@@ -7,9 +7,12 @@ import json
 from pathlib import Path
 
 import agents
+import parallel_gates
+import timing
 import arbiter
 import arbiter_record
 import db
+import finding_origin
 import project_profile
 import risk_record
 import settings
@@ -44,7 +47,7 @@ from owner_notes import read_owner_notes
 # means, is a new schema_version. What each version changed is in the
 # version table in docs/json-api.md.
 
-JSON_SCHEMA_VERSION = 4
+JSON_SCHEMA_VERSION = 5
 
 GATE_READY = "ready"                        # `relay next` will move on without the owner
 GATE_WAITING_ON_AGENT = "waiting_on_agent"  # the current step has no verdict yet
@@ -165,15 +168,18 @@ def _gate(state_name: str, reason: str, *, kind: str | None = None,
           next_phase: str | None = None, approve_command: str | None = None,
           send_back_command: str | None = None, send_back_recommended: bool = False,
           fix_rounds: dict | None = None, time_limit: dict | None = None,
-          arbiter_ruling: dict | None = None, review_loops: int | None = None) -> dict:
+          arbiter_ruling: dict | None = None, review_loops: int | None = None,
+          reroute: dict | None = None) -> dict:
     """`fix_rounds` says how many fix rounds have run, at a fix_rounds gate
     left standing from before the Arbiter (routing.fix_round_summary);
     `time_limit` describes the stop, where a role's time limit stopped it;
     `arbiter_ruling` is the Arbiter's ruling (every string the Arbiter's
     words), at a gate its step stopped at; `review_loops` is how many ran on
     this plan, where the retry limit stopped a route the Arbiter would have
-    taken. Each is there only at its own gate: every other gate reads exactly
-    as it did before them."""
+    taken; `reroute` is the report routed on its introduced findings alone
+    (finding_origin.Reroute.as_record; each logged text the role's words).
+    Each is there only at its own gate: every other gate reads exactly as it
+    did before them."""
     gate = {"state": state_name, "kind": kind, "next_phase": next_phase,
             "reason": reason, "approve_command": approve_command,
             "send_back_command": send_back_command,
@@ -186,6 +192,8 @@ def _gate(state_name: str, reason: str, *, kind: str | None = None,
         gate["arbiter"] = arbiter_ruling
     if review_loops is not None:
         gate["review_loops"] = review_loops
+    if reroute:
+        gate["reroute"] = reroute
     return gate
 
 
@@ -215,16 +223,30 @@ def _records_for_step(task_id: str, state: dict, latest_step: dict, config: dict
         task_id, state, latest_step["phase"], latest_step["step"],
         _frontmatter_or_empty(Path(latest_step["artifact_path"])) if latest_step["artifact_path"] else {},
         config) if latest_step["phase"] in sizing.JUDGING_ROLES else None)
+    # As in cmd_next: whether the verdict rests only on findings already on
+    # the base, read from the recorded reroute once `relay next` has run.
+    reroute, origins_not_read = finding_origin.reroute_for_step(
+        task_id, latest_step["phase"], latest_step["step"], latest_step["verdict"],
+        latest_step["artifact"], latest_step["recorded"], config)
     return {"planned_deploy": planned_deploy, "test_run": test_run, "judgment": judgment,
+            "reroute": reroute, "origins_not_read": origins_not_read,
             "test_command_confirmed": is_test_command_confirmed(task_id, config, test_run),
             "arbiter_report": arbiter_report,
             "latest_task_test_run": test_runs[-1] if test_runs else None,
             "loop_counts": arbiter.loop_counts(state.get("history"), test_runs, VERDICTS_RELAY_TESTS),
-            "already_routed": latest_step["recorded"]}
+            "already_routed": latest_step["recorded"],
+            # As in cmd_next: a Security pass from beside the Reviewer that still stands.
+            "security_stands_at": (parallel_gates.stands_at(task_id, state, config)
+                                   if latest_step["phase"] in ("tester", ARBITER) else None),
+            "security_report_waiting": (
+                latest_step["phase"] == "reviewer" and parallel_gates.waiting_report(
+                    task_id, state, latest_step["step"], config) is not None)}
 
 
 def _decided(state: dict, latest_step: dict, records: dict, config: dict) -> dict:
-    decision = decide_routing(state, latest_step["phase"], latest_step["verdict"], config,
+    reroute = records["reroute"]
+    verdict = reroute.routed_as if reroute else latest_step["verdict"]
+    decision = decide_routing(state, latest_step["phase"], verdict, config,
                               planned_deploy=records["planned_deploy"],
                               test_run=records["test_run"],
                               test_command_confirmed=records["test_command_confirmed"],
@@ -233,7 +255,10 @@ def _decided(state: dict, latest_step: dict, records: dict, config: dict) -> dic
                               latest_task_test_run=records["latest_task_test_run"],
                               loop_counts=records["loop_counts"],
                               already_routed=records["already_routed"],
-                              judgment=records["judgment"])
+                              judgment=records["judgment"], reroute=reroute,
+                              origins_not_read=records["origins_not_read"],
+                              security_stands_at=records["security_stands_at"],
+                              security_report_waiting=records["security_report_waiting"])
     return {"decision": decision, "test_run": records["test_run"], "latest_step": latest_step,
             "loop_counts": records["loop_counts"]}
 
@@ -353,10 +378,11 @@ def _gate_for_decision(task_id: str, state: dict, decided: dict, config: dict) -
     decision = decided["decision"]
     if state.get("status") == "blocked" and decision.outcome != ROUTE_RETRY_LIMIT:
         return _paused_gate()
+    reroute = decision.reroute.as_record() if decision.reroute else None
     if decision.outcome in (ROUTE_COMPLETE, ROUTE_COMPLETE_SKIPPING_OPS):
-        return _gate(GATE_READY, decision.reason, next_phase="done")
+        return _gate(GATE_READY, decision.reason, next_phase="done", reroute=reroute)
     if decision.outcome == ROUTE_ADVANCE:
-        return _gate(GATE_READY, decision.reason, next_phase=decision.next_phase)
+        return _gate(GATE_READY, decision.reason, next_phase=decision.next_phase, reroute=reroute)
 
     approve_command = None
     send_back_command = None
@@ -370,14 +396,20 @@ def _gate_for_decision(task_id: str, state: dict, decided: dict, config: dict) -
         send_back_command = f"{_CLI_CMD} send-back {task_id}"
     fix_rounds = fix_round_summary(state) if decision.lists_fix_rounds else None
     has_ruling = decision.ruling is not None or decision.arbiter_problem is not None
-    return _gate(GATE_WAITING_ON_OWNER, decision.reason, kind=decision.gate_kind,
+    gate = _gate(GATE_WAITING_ON_OWNER, decision.reason, kind=decision.gate_kind,
                  next_phase=decision.next_phase, approve_command=approve_command,
                  send_back_command=send_back_command,
                  send_back_recommended=decision.send_back_recommended,
                  fix_rounds=fix_rounds,
                  arbiter_ruling=_arbiter_details(decided["latest_step"], decision) if has_ruling else None,
                  review_loops=(decided["loop_counts"].review_loops_since_replan
-                               if decision.lists_review_loops else None))
+                               if decision.lists_review_loops else None),
+                 reroute=reroute)
+    if approve_command:
+        logged = finding_origin.clean_pass_follow_ups_at_gate(task_id, decided["latest_step"], config)
+        if logged:
+            gate["pre_existing_follow_ups"] = logged
+    return gate
 
 
 def read_approvals(task_id: str, config: dict) -> list[dict]:
@@ -445,9 +477,12 @@ def status_payload(task_id: str, config: dict) -> dict:
     state = _require_state(task_id, config)
     latest_step = read_latest_step(task_id, state, config)
     artifacts = _step_artifacts(task_id, state, config)
+    durations = timing.step_durations(task_id, config)
     history = [{"step": entry.get("step"), "phase": entry.get("phase"),
-                "verdict": entry.get("verdict"),
+                "verdict": entry.get("verdict"), "routed_as": entry.get("routed_as"),
                 "timestamp": _timestamp_or_none(entry.get("timestamp")),
+                "duration_seconds": (durations.get(entry.get("step"))
+                                     if isinstance(entry.get("step"), int) else None),
                 "artifact": (artifacts.get(entry.get("step"))
                              if isinstance(entry.get("step"), int) else None)}
                for entry in state.get("history") or [] if isinstance(entry, dict)]
@@ -466,10 +501,13 @@ def status_payload(task_id: str, config: dict) -> dict:
         "test_runs": test_runs,
         "interruptions": read_interruptions(task_id, config),
         "time_limit_stops": agents.read_time_limit_stops(task_id, config),
+        "phase_seconds": timing.seconds_by_phase(state.get("history"), durations),
+        "parallel_gates": parallel_gates.read(task_id, config),
         "owner_notes": read_owner_notes(task_id, config),
         "builder_steps": _builder_steps(state, test_runs),
         "arbiter_rulings": arbiter_record.read_rulings(task_id, config),
         "follow_ups": arbiter_record.read_follow_ups(task_id, config),
+        "reroutes": finding_origin.read_reroutes(task_id, config),
         "sizing": _sizing_now(task_id, config),
         "sizing_history": sizing.read_sizing_history(task_id, config),
         "risk_hint": risk_record.latest_risk_hint(task_id, config),

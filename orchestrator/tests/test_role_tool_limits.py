@@ -1,4 +1,4 @@
-"""Every read-only role is held to read-only
+"""The lean pivot (2026-10-29): every read-only role is held to read-only
 tools by Claude Code itself, not only by the words of its role file. Each
 such role lacks Edit, and a PreToolUse hook lets its Write reach only its
 own report under Relay's tasks folder, or a temporary folder."""
@@ -70,7 +70,8 @@ def test_the_guard_lets_a_role_write_a_scratch_file(home, tmp_path):
 
 
 @pytest.mark.parametrize("where", ["repo/src/app.py", "relay-home/registry.yaml",
-                                   "relay-home/tasks/../registry.yaml", "relay-home/tasks"])
+                                   "relay-home/tasks/../registry.yaml", "relay-home/tasks",
+                                   "relay-home/versions/x/orchestrator/settings.py"])
 def test_the_guard_refuses_every_other_write(home, tmp_path, where):
     result = guard(home, write_to(tmp_path / where), tmp_path / "scratch")
     assert result.returncode == 2
@@ -92,9 +93,25 @@ def test_the_guard_refuses_a_call_it_cannot_read(home, tmp_path, payload):
     assert "could not be read" in result.stderr
 
 
-def test_setup_installs_the_guard_where_the_roles_look():
-    text = (REPO / "setup.sh").read_text()
-    assert 'cp "${SCRIPT_DIR}/hooks/"*.sh "${RELAY_HOME}/hooks/"' in text
+def test_setup_installs_the_guard_where_the_roles_look(tmp_path, monkeypatch):
+    """Each read-only role's installed file runs the guard of the version
+    it was installed with, by a path that exists in that version."""
+    import install
+    from tests.install_fixtures import Sandbox, fake_dependencies, make_source
+
+    monkeypatch.setattr(install, "make_dependencies", fake_dependencies)
+    box = Sandbox(tmp_path)
+    source = make_source(tmp_path, "checkout")
+    assert install.install(source, box.relay_home, box.home, out=lambda line: None) == 0
+    version = box.live()
+    for role in READ_ONLY_ROLES:
+        installed = yaml.safe_load((box.agents / f"{role}.md").read_text().split("---\n")[1])
+        (rule,) = installed["hooks"]["PreToolUse"]
+        command = rule["hooks"][0]["command"]
+        assert command == HOOK_COMMAND.replace("/hooks/", f"/versions/{version}/hooks/")
+        guard_path = Path(command.split('"')[1].replace("${RELAY_HOME:-$HOME/Projects/.relay}",
+                                                         str(box.relay_home)))
+        assert guard_path.read_bytes() == HOOK.read_bytes()
 
 
 @pytest.mark.parametrize("name", ["brief.md", "proto.yaml"])

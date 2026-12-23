@@ -87,16 +87,28 @@ def _wait_for_mark(path: Path, within_seconds: float) -> None:
     raise AssertionError(f"the stand-in role never wrote {path.name}")
 
 
+@pytest.fixture
+def stand_in_role(tmp_path):
+    """Puts a stand-in `claude` first on a PATH and gives the folder it writes
+    its pids to, with the environment a process needs to find both."""
+    def put_on_path(script: str) -> tuple[Path, dict]:
+        stand_in = tmp_path / "bin" / "claude"
+        stand_in.parent.mkdir()
+        stand_in.write_text(script)
+        stand_in.chmod(0o755)
+        pids = tmp_path / "pids"
+        pids.mkdir()
+        environment = {**os.environ, "PATH": f"{stand_in.parent}{os.pathsep}{os.environ['PATH']}",
+                       "PIDS_DIR": str(pids), "RELAY_HOME": str(tmp_path / "relay-home")}
+        return pids, environment
+    return put_on_path
+
+
 def test_a_role_past_its_limit_is_stopped_with_every_process_it_started(
-        tmp_path, monkeypatch, no_task_folder):
-    stand_in = tmp_path / "bin" / "claude"
-    stand_in.parent.mkdir()
-    stand_in.write_text(STAND_IN_CLAUDE)
-    stand_in.chmod(0o755)
-    pids = tmp_path / "pids"
-    pids.mkdir()
-    monkeypatch.setenv("PATH", f"{stand_in.parent}{os.pathsep}{os.environ['PATH']}")
-    monkeypatch.setenv("PIDS_DIR", str(pids))
+        stand_in_role, monkeypatch, no_task_folder):
+    pids, environment = stand_in_role(STAND_IN_CLAUDE)
+    monkeypatch.setenv("PATH", environment["PATH"])
+    monkeypatch.setenv("PIDS_DIR", environment["PIDS_DIR"])
     monkeypatch.setattr(agents, "STOP_GRACE_SECONDS", 2)
     config = {"roles": {"tester": {"timeout_seconds": 1}}}
 
@@ -158,15 +170,8 @@ agents.run_role(["claude"], None, 300)
 
 @pytest.mark.parametrize("signal_number", [signal.SIGHUP, signal.SIGTERM],
                          ids=["closed terminal", "plain kill"])
-def test_a_signal_that_ends_relay_stops_the_role_group_first(signal_number, tmp_path):
-    stand_in = tmp_path / "bin" / "claude"
-    stand_in.parent.mkdir()
-    stand_in.write_text(STAND_IN_CLAUDE)
-    stand_in.chmod(0o755)
-    pids = tmp_path / "pids"
-    pids.mkdir()
-    environment = {**os.environ, "PATH": f"{stand_in.parent}{os.pathsep}{os.environ['PATH']}",
-                   "PIDS_DIR": str(pids), "RELAY_HOME": str(tmp_path / "relay-home")}
+def test_a_signal_that_ends_relay_stops_the_role_group_first(signal_number, stand_in_role):
+    pids, environment = stand_in_role(STAND_IN_CLAUDE)
     relay = subprocess.Popen(
         [sys.executable, "-c", RELAY_RUNNING_A_ROLE, str(Path(agents.__file__).parent)],
         env=environment)
@@ -228,15 +233,8 @@ run = agents.run_role(["claude"], None, int(sys.argv[3]))
         "time limit, then Ctrl-C", "Ctrl-C, then a closed terminal",
         "closed terminal, then Ctrl-C"])
 def test_a_second_signal_during_the_grace_does_not_cut_the_stop_short(first, second, ended_by,
-                                                                     tmp_path):
-    stand_in = tmp_path / "bin" / "claude"
-    stand_in.parent.mkdir()
-    stand_in.write_text(STAND_IN_IGNORING_TERM)
-    stand_in.chmod(0o755)
-    pids = tmp_path / "pids"
-    pids.mkdir()
-    environment = {**os.environ, "PATH": f"{stand_in.parent}{os.pathsep}{os.environ['PATH']}",
-                   "PIDS_DIR": str(pids), "RELAY_HOME": str(tmp_path / "relay-home")}
+                                                                     stand_in_role):
+    pids, environment = stand_in_role(STAND_IN_IGNORING_TERM)
     limit = 1 if first is None else 300
     relay = subprocess.Popen(
         [sys.executable, "-c", RELAY_STOPPING_A_ROLE, str(Path(agents.__file__).parent),
@@ -423,23 +421,25 @@ def test_a_role_limit_wins_over_the_global_limit():
 BAD_TIMEOUTS = [0, -5, "2h", True, 1.5, [60]]
 
 
-@pytest.mark.parametrize("bad", BAD_TIMEOUTS, ids=repr)
-def test_a_bad_role_timeout_warns_naming_the_role_and_the_value(bad):
-    config = {"agent_timeout_seconds": 600, "roles": {"tester": {"timeout_seconds": bad}}}
-    launch = agents.launch_settings("tester", config)
-    assert launch.timeout_seconds == 600
-    assert launch.warnings == (
-        f"Warning: roles.tester.timeout_seconds must be a whole number of seconds above 0 "
-        f"(found {bad!r}). Using 600.",)
+# Where the bad value sits: the role asked for, the config that holds the
+# value, the limit Relay falls back to, and how the warning names the setting.
+WHERE_A_BAD_TIMEOUT_SITS = {
+    "role": ("tester",
+             lambda bad: {"agent_timeout_seconds": 600, "roles": {"tester": {"timeout_seconds": bad}}},
+             600, "roles.tester.timeout_seconds must be a whole number of seconds above 0 "),
+    "global": ("reviewer", lambda bad: {"agent_timeout_seconds": bad},
+               7200, "agent_timeout_seconds (for reviewer) must be a whole number of seconds above 0 "),
+}
 
 
-@pytest.mark.parametrize("bad", BAD_TIMEOUTS, ids=repr)
-def test_a_bad_global_timeout_warns_naming_the_role_and_the_value(bad):
-    launch = agents.launch_settings("reviewer", {"agent_timeout_seconds": bad})
-    assert launch.timeout_seconds == 7200
-    assert launch.warnings == (
-        f"Warning: agent_timeout_seconds (for reviewer) must be a whole number of seconds "
-        f"above 0 (found {bad!r}). Using 7200.",)
+@pytest.mark.parametrize("where, bad", [
+    pytest.param(where, bad, id=f"bad_{where}_timeout-{bad!r}")
+    for where in WHERE_A_BAD_TIMEOUT_SITS for bad in BAD_TIMEOUTS])
+def test_a_bad_timeout_warns_naming_the_role_and_the_value(where, bad):
+    phase, config_with, fallback, named_as = WHERE_A_BAD_TIMEOUT_SITS[where]
+    launch = agents.launch_settings(phase, config_with(bad))
+    assert launch.timeout_seconds == fallback
+    assert launch.warnings == (f"Warning: {named_as}(found {bad!r}). Using {fallback}.",)
 
 
 # ---------------------------------------------------------------------------

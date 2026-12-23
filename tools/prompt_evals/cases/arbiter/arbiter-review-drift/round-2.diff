@@ -1,0 +1,18 @@
+diff --git a/slugify.py b/slugify.py
+index 8624f60..46e178d 100644
+--- a/slugify.py
++++ b/slugify.py
+@@ -26,10 +26,10 @@ def _truncate_at_word_boundary(slug: str, max_length: int) -> str:
+     the start of its first word when that word alone is longer."""
+     if slug[max_length] == "-":
+         return slug[:max_length]
+-    last_hyphen = slug.rfind("-", 0, max_length)
+-    if last_hyphen == -1:
++    boundary_index = slug.rfind("-", 0, max_length)
++    if boundary_index == -1:
+         return slug[:max_length]
+-    return slug[:last_hyphen]
++    return slug[:boundary_index]
+ 
+ 
+ def _parse(argv: list[str]) -> tuple[Optional[int], str]:

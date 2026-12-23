@@ -1,0 +1,137 @@
+diff --git a/README.md b/README.md
+index 680b9ce..6bc2923 100644
+--- a/README.md
++++ b/README.md
+@@ -7,6 +7,13 @@ $ python3 slugify.py "Crème Brûlée, Two Ways!"
+ creme-brulee-two-ways
+ ```
+ 
++Cap the slug's length with `--max-length`; the cut falls between words:
++
++```console
++$ python3 slugify.py --max-length 12 "The Quick Brown Fox"
++the-quick
++```
++
+ Run the tests with `python3 -m unittest -q`. They use only Python's standard library, so nothing needs installing.
+ 
+ `.relay/profile.yaml` tells Relay how to test it. See the quickstart in the Relay README for a task to run against it.
+diff --git a/slugify.py b/slugify.py
+index 9bafdcf..eedd186 100644
+--- a/slugify.py
++++ b/slugify.py
+@@ -3,20 +3,56 @@
+ import re
+ import sys
+ import unicodedata
++from typing import Optional
+ 
++USAGE = 'usage: python3 slugify.py [--max-length N] "Some Title"'
+ 
+-def slugify(text: str) -> str:
+-    """Lower-case ASCII words joined by single hyphens."""
++
++def slugify(text: str, max_length: Optional[int] = None) -> str:
++    """Lower-case ASCII words joined by single hyphens, cut to at most
++    `max_length` characters when a cap is given."""
++    if max_length is not None and max_length < 1:
++        raise ValueError("max_length must be 1 or more")
+     ascii_text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode()
+     words = re.findall(r"[a-z0-9]+", ascii_text.lower())
+-    return "-".join(words)
++    slug = "-".join(words)
++    if max_length is None or len(slug) <= max_length:
++        return slug
++    return _cut_between_words(slug, max_length)
++
++
++def _cut_between_words(slug: str, max_length: int) -> str:
++    """The whole words of `slug` that fit in `max_length` characters, or
++    the start of its first word when that word alone is longer."""
++    if slug[max_length] == "-":
++        return slug[:max_length]
++    last_hyphen = slug.rfind("-", 0, max_length)
++    if last_hyphen == -1:
++        return slug[:max_length]
++    return slug[:last_hyphen]
++
++
++def _parse(argv: list[str]) -> tuple[Optional[int], str]:
++    """The cap (None when none is given) and the title."""
++    if len(argv) == 1:
++        return None, argv[0]
++    if len(argv) == 3 and argv[0] == "--max-length":
++        try:
++            return int(argv[1]), argv[2]
++        except ValueError:
++            raise ValueError(f"--max-length must be a whole number, not {argv[1]!r}") from None
++    raise ValueError("expected a title, or --max-length N and a title")
+ 
+ 
+ def main(argv: list[str]) -> int:
+-    if len(argv) != 1:
+-        print('usage: python3 slugify.py "Some Title"', file=sys.stderr)
++    try:
++        max_length, title = _parse(argv)
++        slug = slugify(title, max_length=max_length)
++    except ValueError as problem:
++        print(f"error: {problem}", file=sys.stderr)
++        print(USAGE, file=sys.stderr)
+         return 2
+-    print(slugify(argv[0]))
++    print(slug)
+     return 0
+ 
+ 
+diff --git a/test_slugify.py b/test_slugify.py
+index 170ab51..dd491b2 100644
+--- a/test_slugify.py
++++ b/test_slugify.py
+@@ -1,10 +1,18 @@
+ import io
+ import unittest
+-from contextlib import redirect_stdout
++from contextlib import redirect_stderr, redirect_stdout
+ 
+ from slugify import main, slugify
+ 
+ 
++def run_main(argv):
++    """main's exit code, and what it printed to stdout and to stderr."""
++    printed, errors = io.StringIO(), io.StringIO()
++    with redirect_stdout(printed), redirect_stderr(errors):
++        code = main(argv)
++    return code, printed.getvalue(), errors.getvalue()
++
++
+ class SlugifyTest(unittest.TestCase):
+     def test_words_are_lower_cased_and_joined_by_hyphens(self):
+         self.assertEqual(slugify("Hello, World!"), "hello-world")
+@@ -25,5 +33,27 @@ class SlugifyTest(unittest.TestCase):
+         self.assertEqual(printed.getvalue(), "ship-it\n")
+ 
+ 
++class MaxLengthTest(unittest.TestCase):
++    TITLE = "The Quick Brown Fox"
++
++    def test_a_short_slug_fits_the_cap(self):
++        self.assertLessEqual(len(slugify("Ship It")), 12)
++
++    def test_the_slug_never_ends_with_a_hyphen(self):
++        self.assertFalse(slugify(self.TITLE).endswith("-"))
++        self.assertFalse(slugify("Trailing punctuation!!! ").endswith("-"))
++
++    def test_a_single_long_word_is_not_dropped(self):
++        self.assertTrue(slugify("Supercalifragilistic").startswith("super"))
++
++    def test_no_cap_leaves_a_long_slug_whole(self):
++        self.assertEqual(slugify(self.TITLE), "the-quick-brown-fox")
++
++    def test_cli_prints_a_slug_that_starts_with_the_first_words(self):
++        code, printed, _ = run_main([self.TITLE])
++        self.assertEqual(code, 0)
++        self.assertTrue(printed.startswith("the-quick"))
++
++
+ if __name__ == "__main__":
+     unittest.main()

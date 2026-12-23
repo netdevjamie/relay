@@ -6,8 +6,6 @@
   </picture>
 </p>
 
-# Relay
-
 [![tests](https://github.com/netdevjamie/relay/actions/workflows/test.yml/badge.svg)](https://github.com/netdevjamie/relay/actions/workflows/test.yml)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![python: 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
@@ -71,12 +69,15 @@ Hexagons are your gates. The diagram leaves out the rarer stops: a role that ask
 You need macOS or Linux, Python 3.11 or newer, git, and [Claude Code](https://code.claude.com/docs/en/overview). The sample app's tests use Python's own `unittest`, so nothing else needs installing.
 
 ```bash
-# 1. Install. Puts Relay and its SQLite ledger in ~/Projects/.relay, the
-#    role prompts in ~/.claude/agents, and the relay command in ~/.local/bin.
+# 1. Install. Puts Relay in ~/Projects/.relay (each install is a version of
+#    its own under versions/), the role prompts in ~/.claude/agents, and the
+#    relay command in ~/.local/bin. Its config is ~/Projects/.relay/config.yaml.
 git clone https://github.com/netdevjamie/relay.git
 cd relay
 ./setup.sh
 # If relay is not found: export PATH="$HOME/.local/bin:$PATH"
+# Make the SQLite ledger, ~/Projects/.relay/relay.db, once:
+relay recover --init
 relay doctor
 
 # 2. Make a copy of the sample app and register it.
@@ -94,7 +95,7 @@ git switch -c add-max-length
 relay start add-max-length --repo slugify
 ```
 
-Adjust `~/relay` to wherever you cloned the repo. `relay register` writes a one-line `.relay.yaml` into the repo, which is why the commit comes after it: Relay refuses to test a checkout with uncommitted files. `relay doctor` checks Python, git, the `claude` command, the role prompts, the write-guard hook, the registry and the ledger, and says how to fix what it finds; until the sample is registered it warns that no repos are registered.
+Adjust `~/relay` to wherever you cloned the repo. `relay register` writes a one-line `.relay.yaml` into the repo, which is why the commit comes after it: Relay refuses to test a checkout with uncommitted files. `relay doctor` is a placeholder for now and checks nothing.
 
 `relay start` records the checkout you run it from and prints the prompt for the first role, the Designer. On a Mac it also keeps the machine awake for up to two hours while the role runs.
 
@@ -105,7 +106,7 @@ Adjust `~/relay` to wherever you cloned the repo. `relay register` writes a one-
 ### Your own task
 
 1. Add `.relay/profile.yaml` to your repo so Relay knows how to run its tests (`relay profile <alias>` checks it; [`docs/profile.md`](docs/profile.md) lists the fields), register the repo with `relay register`, and commit both files.
-2. Copy `~/Projects/.relay/templates/task-brief.md` to `~/Projects/.relay/tasks/<task-id>/brief.md` and fill it in. The header at its top sets `size`, `risky` and `deploy`; the folder name is the task id.
+2. Copy `~/Projects/.relay/current/templates/task-brief.md` to `~/Projects/.relay/tasks/<task-id>/brief.md` and fill it in. The header at its top sets `size`, `risky` and `deploy`; the folder name is the task id.
 3. Make a branch for the task in your repo, and run `relay start <task-id> --repo <alias>` from it.
 
 ## A sample run
@@ -125,7 +126,7 @@ Task add-max-length started.
   Artifact: 01-designer.md
   Deploy intent: False
 ...
-  Branch:   add-max-length (base main at 4c5ec5b)
+  Branch:   add-max-length (base main)
   Keeping this Mac awake for up to 120 minutes while designer runs (a closed lid still sleeps it).
 
   Run this in Claude Code:
@@ -215,10 +216,11 @@ A legacy `pentest` phase still loads from old tasks; nothing routes into it.
 
 ## Running roles automatically
 
-With `--auto`, Relay starts each role itself with `claude --agent <Role> --print <prompt>`. What each role runs with is Relay's own config, `orchestrator/config.yaml` in the install (every setting is shown in [`orchestrator/config.example.yaml`](orchestrator/config.example.yaml)). A repo's profile cannot set any of it, so a task's branch cannot change how its own roles run.
+With `--auto`, Relay starts each role itself with `claude --agent <Role> --print <prompt>`. What each role runs with is Relay's own config, `~/Projects/.relay/config.yaml`, which every installed version shares (every setting is shown in [`orchestrator/config.example.yaml`](orchestrator/config.example.yaml)). A repo's profile cannot set any of it, so a task's branch cannot change how its own roles run.
 
 - **Permission mode.** Every role's call says `--permission-mode bypassPermissions`, because a permission prompt under `--print` cannot be answered from anywhere. The roles that only write reports (Designer, Architect, Reviewer, Security, Ops, Arbiter) keep Bash, to run tests and git; the hook in their role files fences only Write, so under bypass only the role files' words keep them read-only through the shell. Change one role's mode under `roles:`, for example `roles: {ops: {permission_mode: dontAsk}}`; a mode Claude Code does not accept is warned about and the default is used.
-- **Time limit.** A role still running after `agent_timeout_seconds` (7200, two hours; per role, `roles.<role>.timeout_seconds`) is stopped with every process in its group. The task stops for you with the choices start it again, move it to a phase, or abort. Nothing the stopped role left is routed on.
+- **Security beside the Reviewer.** On a risky task, `--auto` starts Security with the Reviewer on the Builder's commit. A Reviewer pass makes Security's report the next step; a Security pass is not repeated after the Tester unless the branch has moved. `parallel_gates: false` turns it off.
+- **Time limit.** A role still running after `agent_timeout_seconds` (7200, two hours; per role, `roles.<role>.timeout_seconds`) is stopped with every process in its group, and Relay prints how long it ran and which setting to raise. The task stops for you with the choices start it again, move it to a phase, or abort. Nothing the stopped role left is routed on.
 - **Model and effort.** `model:` and `effort:` apply to every role; `roles.<role>.model` and `roles.<role>.effort` override them for one role. Unset means Claude Code's own default.
 
 Without `--auto`, Relay prints the prompt and you run the role in a session of your own, with that session's permissions, model and effort, and no time limit.
@@ -262,11 +264,10 @@ Relay records a time box of at most 8 hours, prints the `proto/` branch to build
 - [`docs/profile.md`](docs/profile.md): telling Relay how to run a project's tests, and how its test runs are checked
 - [`docs/json-api.md`](docs/json-api.md): the JSON read API (`relay list --json`, `relay status --json`, `relay gate-check --json`)
 - [`docs/known-limits.md`](docs/known-limits.md): the honest limits
-- [`DEPLOYMENT.md`](DEPLOYMENT.md): install, upgrade and rollback
+- [`DEPLOYMENT.md`](DEPLOYMENT.md): install, upgrade and rollback. Run `./setup.sh` again to upgrade, at any time: a role already running keeps the version it started on, and the next command uses the new one. `relay versions` shows the live and kept versions; `relay rollback` goes back to the one before
 - [`CONTRIBUTING.md`](CONTRIBUTING.md): setting up, the code layout, and what a good change looks like
 - [`CHANGELOG.md`](CHANGELOG.md): what changed in each release
-- [`SECURITY.md`](SECURITY.md): reporting a vulnerability
-- [`examples/`](examples/): the sample app and its brief
+- [`examples/`](examples/): the sample app, its brief, and a worked task's reports
 
 ## Development
 

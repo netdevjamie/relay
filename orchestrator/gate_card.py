@@ -89,8 +89,9 @@ class Choice:
 def items_to_log(status: dict, reports=None) -> list[dict]:
     """What accept-and-log records at this gate: at an Arbiter step, its
     follow-ups and known flaws; at a Reviewer, Tester or Security step,
-    every rated finding the board reads from its report. Each is
-    {kind, text, severity, from}."""
+    every rated finding the board reads from its report, except those
+    Relay records automatically as already on the base. Each
+    is {kind, text, severity, from}."""
     latest = status["latest_step"] or {}
     ruling = status["gate"].get("arbiter")
     if latest.get("phase") == ARBITER:
@@ -106,8 +107,12 @@ def items_to_log(status: dict, reports=None) -> list[dict]:
     read = reports.get(latest["artifact"])
     if not read or read["too_large"] or not read["report"]:
         return []
+    gate = status["gate"]
+    automatic = gate.get("pre_existing_follow_ups") or (gate.get("reroute") or {}).get("logged", [])
+    already_logged = {item.get("number") for item in automatic}
     return [{"kind": "finding", "text": finding["statement"], "severity": finding["severity"],
-             "from": latest["artifact"]} for finding in read["report"]["findings"]]
+             "from": latest["artifact"]} for finding in read["report"]["findings"]
+            if finding["number"] not in already_logged]
 
 
 def _arbiter_options(gate: dict) -> tuple[list[Choice], list[Choice]]:
@@ -286,7 +291,7 @@ def _findings_lines(findings: dict) -> list[str]:
     lines = []
     for group in findings["groups"]:
         lines.append(f"{group['title']} ({group['count']})")
-        lines += [f"  {item['number']}. {printable(item['statement'], QUOTED_LIMIT)}"
+        lines += [f"  {item['number']}. {_origin_words(item)}{printable(item['statement'], QUOTED_LIMIT)}"
                   for item in group["items"]]
     not_rated = findings["not_rated"]
     if not_rated:
@@ -297,6 +302,12 @@ def _findings_lines(findings: dict) -> list[str]:
     if findings["empty_message"]:
         lines.append(findings["empty_message"])
     return lines
+
+
+def _origin_words(item: dict) -> str:
+    """"pre-existing: " ahead of a finding the role tagged; nothing for an
+    untagged one. The origin is one of report_reader.ORIGINS, never free text."""
+    return f"{item['origin']}: " if item.get("origin") else ""
 
 
 def _choice_lines(task_id: str, status: dict, offered: list[Choice]) -> list[str]:

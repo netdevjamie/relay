@@ -15,21 +15,22 @@ import pytest
 ORCHESTRATOR = Path(__file__).resolve().parent.parent
 
 # Lowest layer first. A module may import only from modules before it.
-LAYERS = ["settings", "sizing", "proto", "run_state", "base_trust", "arbiter", "routing", "role_context", "agents",
-          "recorded_runs", "risk_record", "owner_notes", "arbiter_record", "read_api", "board_view",
-          "gate_card", "commands", "relay"]
+LAYERS = ["settings", "timing", "sizing", "proto", "run_state", "base_trust", "arbiter", "finding_origin", "routing", "role_context", "agents",
+          "parallel_gates", "recorded_runs", "risk_record", "owner_notes", "arbiter_record", "read_api", "board_view",
+          "gate_card", "audit", "commands", "relay"]
 # These load without any of the layered modules.
 STANDALONE = ["db", "migrate_legacy", "evidence", "project_profile", "doctor", "awake", "markdown_blocks", "printable",
               "scratch_checkout", "seen_to_fail", "test_harness",
-              "report_reader", "bounded_yaml", "risk_hint"]
+              "report_reader", "bounded_yaml", "risk_hint", "install_layout", "running", "install",
+              "read_only_ledger", "audit_ledger", "receipt"]
 
 # Replaced at run time by tests, or rebound with `global`. A by-value copy
 # (`from settings import TASKS_DIR`) would never see the replacement.
 READ_THROUGH_MODULE = {
-    "settings": {"TASKS_DIR", "REGISTRY_PATH", "CONFIG_PATH", "_db_connection",
-                 "load_config", "_db_path"},
+    "settings": {"TASKS_DIR", "REGISTRY_PATH", "CONFIG_PATH", "LEGACY_CONFIG_PATH", "VERSION_DIR",
+                 "_db_connection", "load_config", "_db_path"},
     "read_api": {"read_gate"},
-    "agents": {"invoke_agent", "run_role"},
+    "agents": {"invoke_agent", "run_role", "invoke_agent_with_another", "run_roles_together"},
 }
 
 

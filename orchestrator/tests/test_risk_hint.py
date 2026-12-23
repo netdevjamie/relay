@@ -140,8 +140,8 @@ def test_defaults_name_no_project():
         assert category in project_profile.RISK_CATEGORIES
         for pattern in patterns:
             lowered = pattern.lower()
-            assert not any(name in lowered for name in ("relay", "orchestrator", "example-api",
-                                                        "my-app")), pattern
+            assert not any(name in lowered for name in ("relay", "orchestrator", "sampleapp",
+                                                        "demoapp")), pattern
             if "/" in pattern:
                 assert pattern.startswith((".github/", ".gitlab")), pattern
     assert set(risk_hint.DEFAULT_PATTERNS) == set(project_profile.RISK_CATEGORIES)
@@ -238,6 +238,13 @@ def test_each_unavailable_case_gives_one_line_and_no_categories(repo, tmp_path):
         (risk_hint.work_out(repo, "main"), risk_hint.NO_TRUSTED_BASE),
         (risk_hint.work_out(repo, commit_of(orphan)), risk_hint.NO_FORK),
     ]
+    # A branch of the same repo that shares no history with the base: the
+    # base itself is never guessed as the fork point.
+    base = commit_of(repo)
+    git(repo, "switch", "-q", "--orphan", "task")
+    add(repo, "auth.py")
+    commit_all(repo, "orphan")
+    cases.append((risk_hint.work_out(repo, base), risk_hint.NO_FORK))
     for hint, reason in cases:
         assert (hint["available"], hint["reason"], hint["categories"]) == (False, reason, [])
         assert risk_hint.summary(hint) == f"risk hint: not available ({reason})"

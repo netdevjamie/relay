@@ -1,33 +1,37 @@
 """The commands DEPLOYMENT.md gives for an install, run on a stand-in home.
 
-The backup, the rollback, the comparison after an install and the smoke are
-read out of the notes and run as written, with HOME set to a folder the test
-makes. The stand-in install is made by setup.sh's own `mkdir` and `cp`
-lines, so a place the install starts to write and the rollback does not put
-back fails here. Nothing under the real home folder is read or written.
+The comparison after an install and the smoke are read out of the notes and
+run as written, with HOME set to a folder the test makes, against a real
+install into it (orchestrator/install.py, the dependency step replaced by
+the test interpreter). The notes no longer ask the owner to check other
+tabs or to back anything up by hand, and say what the versioned install,
+the rollback, the kept versions, the held ledger upgrade and the move from
+the old layout do. Nothing under the real home folder is read or written.
 """
 import os
-import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
+import agents
+import install
+from tests.install_fixtures import Sandbox, fake_dependencies, make_source
+
 REPO = Path(__file__).resolve().parents[2]
 INSTALL_NOTES = REPO / "DEPLOYMENT.md"
 PROFILE = REPO / ".relay" / "profile.yaml"
-SETUP_SCRIPT = REPO / "setup.sh"
-ROLLBACK_HEADING = "Backup and rollback"
-# setup.sh copies this only when missing: the example config when the
-# install has no config.yaml.
-COPIES_AN_INSTALL_DOES_NOT_ALWAYS_MAKE = ("config.example.yaml",)
-INSTALL_WRITE = re.compile(r'^\s*(mkdir -p|cp) "\$\{(SCRIPT_DIR|RELAY_HOME|HOME)\}')
-# What an install must leave as it is, and a rollback after it.
-LEDGER = "Projects/.relay/relay.db"
-TASK_REPORT = "Projects/.relay/tasks/some-task/01-designer.md"
-INSTALL_CONFIG = "Projects/.relay/orchestrator/config.yaml"
-REGISTRY = "Projects/.relay/registry.yaml"
-NEVER_IN_A_BACKUP = {"relay.db", "tasks", "locks", "config.yaml", "registry.yaml"}
+README = REPO / "README.md"
+KNOWN_LIMITS = REPO / "docs" / "known-limits.md"
+ROLLBACK_HEADING = "Rollback"
+NEW_CAP_SENTENCE = "nothing you found is rated medium or high"
+SHARED_CONFIG = "~/Projects/.relay/config.yaml"
+
+
+def notes_text() -> str:
+    """The notes with their line breaks folded, so a sentence reads whole."""
+    return " ".join(INSTALL_NOTES.read_text().split())
 
 
 def fenced_blocks() -> list[list[str]]:
@@ -51,20 +55,16 @@ def the_block(description: str, is_wanted) -> str:
     return "\n".join(wanted[0])
 
 
-def backup_block() -> str:
-    return the_block("the backup before an install",
-                     lambda block: block[0].startswith("BK="))
-
-
-def restore_block() -> str:
-    return the_block("the rollback's copy lines",
-                     lambda block: all(line.startswith('cp ') and ' "$BK"/' in line
-                                       for line in block))
-
-
 def comparison_block() -> str:
     return the_block("the comparison after an install",
-                     lambda block: block[0].startswith("diff -rq agents ~/.claude/agents"))
+                     lambda block: block[0].startswith("diff -rq agents ~/Projects/.relay/current/agents"))
+
+
+def the_line(description: str, start: str) -> str:
+    lines = [line.strip() for line in INSTALL_NOTES.read_text().splitlines()
+             if line.strip().startswith(start)]
+    assert len(lines) == 1, f"DEPLOYMENT.md must give {description} once"
+    return lines[0]
 
 
 def run_in(home: Path, script: str, stop_at_first_error: bool = True, **more_environment):
@@ -76,118 +76,116 @@ def run_in(home: Path, script: str, stop_at_first_error: bool = True, **more_env
                           capture_output=True, text=True, timeout=60)
 
 
-def install_into(home: Path) -> None:
-    """What `./setup.sh` copies, by its own lines, into the stand-in home."""
-    writes = [line for line in SETUP_SCRIPT.read_text().splitlines()
-              if INSTALL_WRITE.match(line)
-              and not any(name in line for name in COPIES_AN_INSTALL_DOES_NOT_ALWAYS_MAKE)]
-    assert any("cp " in line for line in writes), "setup.sh no longer copies with the lines read here"
-    done = run_in(home, "\n".join(writes), SCRIPT_DIR=str(REPO),
-                  RELAY_HOME=str(home / "Projects" / ".relay"))
-    assert done.returncode == 0, done.stderr
-
-
-def files_under(home: Path, apart_from: Path | None = None) -> dict[str, bytes]:
+def files_under(home: Path) -> dict[str, bytes]:
     return {str(path.relative_to(home)): path.read_bytes()
             for path in sorted(home.rglob("*"))
-            if path.is_file() and not path.is_symlink()
-            and (apart_from is None or apart_from not in path.parents)}
+            if path.is_file() and not path.is_symlink()}
 
 
 @pytest.fixture
-def home(tmp_path):
-    stand_in = tmp_path / "home"
-    stand_in.mkdir()
-    install_into(stand_in)
-    return stand_in
+def box(tmp_path, monkeypatch) -> Sandbox:
+    """A stand-in home with this checkout installed into it."""
+    monkeypatch.setattr(install, "make_dependencies", fake_dependencies)
+    sandbox = Sandbox(tmp_path)
+    assert install.install(make_source(tmp_path, "checkout"), sandbox.relay_home, sandbox.home,
+                           out=lambda line: None) == 0
+    return sandbox
 
 
-@pytest.fixture
-def rolled_back(home):
-    """An older install is backed up, a newer one is installed over it, Relay
-    records more work, and the rollback is run. Returns the files at each
-    point, each as {path under the stand-in home: content}."""
-    for path in home.rglob("*"):
-        if path.is_file():
-            path.write_bytes(b"older\n" + path.read_bytes())
-    for kept, content in ((LEDGER, "ledger at the backup"), (TASK_REPORT, "a report"),
-                          (INSTALL_CONFIG, "max_retries: 3"), (REGISTRY, "repos: {}")):
-        (home / kept).parent.mkdir(parents=True, exist_ok=True)
-        (home / kept).write_text(content)
-    before = files_under(home)
-
-    backed_up = run_in(home, backup_block())
-    assert backed_up.returncode == 0, backed_up.stderr
-    backup_folder = Path(backed_up.stdout.split()[-1])
-    assert home in backup_folder.parents, "the backup block must print the folder it made last"
-
-    install_into(home)
-    installed = files_under(home, apart_from=backup_folder)
-    written = sorted(path for path in installed if installed[path] != before.get(path))
-    (home / LEDGER).write_text("ledger after more work")
-    (home / TASK_REPORT).with_name("02-architect.md").write_text("a later report")
-
-    restored = run_in(home, restore_block(), BK=str(backup_folder))
-    assert restored.returncode == 0, restored.stderr
-    return {"before": before, "written": written, "backup_folder": backup_folder,
-            "after": files_under(home, apart_from=backup_folder)}
+def test_the_notes_no_longer_ask_to_check_other_tabs_or_back_up_by_hand():
+    notes = notes_text()
+    assert not [block for block in fenced_blocks() if block and block[0].startswith("BK=")], (
+        "DEPLOYMENT.md still gives a hand backup before an install")
+    assert not [block for block in fenced_blocks() if any(' "$BK"/' in line for line in block)], (
+        "DEPLOYMENT.md still gives copy lines to roll back with")
+    assert not [block for block in fenced_blocks()
+                if any(line.startswith("cp -p ~/Projects/.relay/relay.db") for line in block)], (
+        "DEPLOYMENT.md still gives a hand copy of the ledger")
+    for gone in ("No Reviewer, Tester or Security is running now",
+                 "Install when no Reviewer, Tester or Security is running",
+                 "Keep one Claude Code session open that was opened before the install"):
+        assert gone not in notes, f"DEPLOYMENT.md still says: {gone}"
 
 
-def test_the_rollback_puts_back_every_file_the_install_writes(rolled_back):
-    before, after = rolled_back["before"], rolled_back["after"]
-    assert ".claude/agents/builder.md" in rolled_back["written"]
-    assert "Projects/.relay/orchestrator/agents.py" in rolled_back["written"]
-    not_put_back = [path for path in rolled_back["written"] if after[path] != before.get(path)]
-    assert not_put_back == [], (
-        "the rollback in DEPLOYMENT.md leaves files the install wrote as the install left them")
+def test_the_notes_describe_versions_rollback_retention_the_held_upgrade_and_the_migration():
+    notes = notes_text()
+    for said in ("relay versions", "relay rollback", "relay rollback <id>", "Three versions",
+                 SHARED_CONFIG, install.NEW_SESSION_NOTE, "The upgrade waits while anything runs",
+                 "in the last two hours", "-in-place", "Nothing went live",
+                 "Another install or rollback is under way", "cannot read the ledger",
+                 "never run `./setup.sh` from a checkout older than this change"):
+        assert said in notes, f"DEPLOYMENT.md does not say: {said}"
+    assert install.VERSIONS_KEPT == 3
 
 
-def test_the_rollback_leaves_the_ledger_and_the_tasks_as_they_are_now(rolled_back):
-    """A rollback never puts back the ledger or a task folder of the day of
-    the backup: what Relay recorded since would be lost."""
-    after = rolled_back["after"]
-    later_report = str(Path(TASK_REPORT).with_name("02-architect.md"))
-    assert after[LEDGER] == b"ledger after more work", "the rollback put back an older ledger"
-    assert after.get(later_report) == b"a later report"
-    assert after[INSTALL_CONFIG] == b"max_retries: 3" and after[REGISTRY] == b"repos: {}"
+def test_the_comparison_after_an_install_names_a_changed_file_in_each_place(box):
+    """Nothing is printed for an install that equals the checkout, and a
+    changed file is named in each of the three places."""
+    comparison = comparison_block()
+    same = run_in(box.home, comparison, stop_at_first_error=False)
+    assert same.stdout == "" and same.stderr == "", (
+        "the comparison in DEPLOYMENT.md prints a line for an install that equals the checkout")
+    live = box.version(box.live())
+    for changed in (box.agents / "security.md", live / "agents" / "security.md",
+                    live / "orchestrator" / "agents.py", live / "claude-agents" / "builder.md"):
+        as_installed = changed.read_bytes()
+        changed.write_bytes(as_installed + b"\nchanged\n")
+        differs = run_in(box.home, comparison, stop_at_first_error=False)
+        changed.write_bytes(as_installed)
+        as_named = str(changed).replace(str(live), str(box.relay_home / "current"))
+        assert as_named in differs.stdout, (
+            f"the comparison in DEPLOYMENT.md does not name a changed {changed.relative_to(box.home)}")
 
 
-def test_the_backup_holds_only_what_the_install_writes(rolled_back):
-    backup_folder = rolled_back["backup_folder"]
-    held = {path.name for path in backup_folder.rglob("*")}
-    assert held & NEVER_IN_A_BACKUP == set(), (
-        "the backup in DEPLOYMENT.md holds the ledger, tasks or settings, which no rollback may restore")
-    assert {"agents.py", "requirements.txt", "builder.md", "task-brief.md",
-            "relay"} <= held
+def test_the_smoke_for_the_rating_line_tells_the_new_code_from_the_old(box):
+    """On the installed code the smoke prints the line the three rating
+    phases are given and nothing for the Builder. On code with no rating
+    line it fails."""
+    smoke = the_line("the smoke that prints the rating line",
+                     "cd /tmp && ~/Projects/.relay/current/orchestrator/.venv/bin/python3")
+    as_installed = files_under(box.home)
+    new_code = run_in(box.home, smoke)
+    assert new_code.stdout.splitlines() == [agents.rating_line("security"), "''"], new_code.stderr
+    assert files_under(box.home) == as_installed, "the smoke wrote or changed a file under the home folder"
+    assert f'"{agents.rating_line("security")}"' in notes_text(), (
+        "the line DEPLOYMENT.md says to expect is not the one the code prints")
+
+    (box.version(box.live()) / "orchestrator" / "agents.py").write_text('"""The code before the rating line."""\n')
+    old_code = run_in(box.home, smoke)
+    assert old_code.returncode != 0 and "has no attribute 'rating_line'" in old_code.stderr
 
 
-def test_the_profile_rollback_names_the_steps_and_what_never_to_restore():
+def test_the_smoke_for_the_role_text_tells_the_new_security_file_from_the_old(box):
+    count = the_line("the count of the new cap sentence in the installed Security file",
+                     f'grep -c "{NEW_CAP_SENTENCE}"')
+    assert run_in(box.home, count).stdout.strip() == "1"
+    installed_role = box.agents / "security.md"
+    installed_role.write_text(installed_role.read_text().replace(NEW_CAP_SENTENCE, "you found nothing to fix"))
+    assert run_in(box.home, count).stdout.strip() == "0"
+
+
+def test_the_profile_rollback_names_relay_rollback_and_what_never_to_restore():
     rollback = [line.split("rollback:", 1)[1] for line in PROFILE.read_text().splitlines()
                 if line.strip().startswith("rollback:")]
     assert len(rollback) == 1, "the profile must name one rollback"
-    assert f"### {ROLLBACK_HEADING}" in INSTALL_NOTES.read_text().splitlines(), (
-        "DEPLOYMENT.md has no section with the rollback's steps")
-    assert ROLLBACK_HEADING in rollback[0] and "DEPLOYMENT.md" in rollback[0], (
+    assert f"## {ROLLBACK_HEADING}" in INSTALL_NOTES.read_text().splitlines(), (
+        "DEPLOYMENT.md has no section with the rollback")
+    assert "relay rollback" in rollback[0], "the profile's rollback does not name relay rollback"
+    assert f'"{ROLLBACK_HEADING}" in DEPLOYMENT.md' in rollback[0], (
         "the profile's rollback does not name the section of DEPLOYMENT.md that has the steps")
     assert "Never restore relay.db or tasks/" in rollback[0], (
         "the profile's rollback does not say never to restore the ledger or the tasks")
 
 
-def test_the_comparison_after_an_install_names_a_changed_file_in_each_place(home):
-    """Nothing is printed for an install that equals the checkout, a leftover
-    module included, and a changed file is named in each of the three places."""
-    (home / "Projects" / ".relay" / "orchestrator" / "flow.py").write_text("# left over\n")
-    comparison = comparison_block()
-    same = run_in(home, comparison, stop_at_first_error=False)
-    assert same.stdout == "" and same.stderr == "", (
-        "the comparison in DEPLOYMENT.md prints a line for an install that equals the checkout")
-    for changed in (home / ".claude" / "agents" / "security.md",
-                    home / "Projects" / ".relay" / "agents" / "security.md",
-                    home / "Projects" / ".relay" / "orchestrator" / "agents.py"):
-        as_installed = changed.read_bytes()
-        changed.write_bytes(as_installed + b"\nchanged\n")
-        differs = run_in(home, comparison, stop_at_first_error=False)
-        changed.write_bytes(as_installed)
-        assert str(changed) in differs.stdout, (
-            f"the comparison in DEPLOYMENT.md does not name a changed {changed.relative_to(home)}")
+def test_the_readme_install_lines_match_the_notes():
+    readme = " ".join(README.read_text().split())
+    for said in ("relay rollback", "relay versions", SHARED_CONFIG):
+        assert said in readme, f"README does not say: {said}"
+    assert "`orchestrator/config.yaml` in the install" not in readme
 
+
+def test_known_limits_no_longer_say_to_install_only_when_no_role_runs():
+    limits = KNOWN_LIMITS.read_text()
+    assert "Install when no Reviewer, Tester or Security is running" not in limits
+    assert "is not in the repo (left over from an older version?)" not in limits, (
+        "known-limits still describes the warning the old setup.sh printed")

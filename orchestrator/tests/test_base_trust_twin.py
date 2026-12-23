@@ -1,5 +1,5 @@
-"""A base twin that differs only by case, for every reader of a task's
-base.
+"""The Tester's case (relay-agent-launch-hardening step 18, efa2cd7), for
+every reader of a task's base.
 
 On a case-insensitive disk (this Mac's default) the base has usually moved
 since the clone, so a fetch has already written `refs/remotes/origin/main`
@@ -28,9 +28,8 @@ import recorded_runs
 import risk_record
 import run_state
 import settings
-from tests.git_fixtures import commit_all, git
-from tests.test_phase_prompt import add_packed_ref, disk_ignores_case
-from tests.test_send_back import config  # noqa: F401  (a fixture)
+from tests.git_fixtures import add_packed_ref, commit_all, disk_ignores_case, git
+from tests.walk_fixtures import config  # noqa: F401  (a fixture)
 
 KINDS = ["loose", "packed", "tag"]
 TWIN_KINDS = ["loose", "packed"]
@@ -247,14 +246,20 @@ def test_the_sizing_hint_reads_the_fork_and_risk_paths_at_the_recorded_commit(
     assert auth and "src/gatekeeper_rules.py" in auth[0]["paths"]
 
 
-@pytest.mark.parametrize("phase", list(agents.AGENT_NAMES))
 @pytest.mark.parametrize("kind", KINDS)
-def test_the_role_prompt_names_the_recorded_commit(kind, phase, world, config, launched):
+def test_the_role_prompt_names_the_recorded_commit(kind, world, config, launched):
+    """Every role, in one world per kind: a failure names each role whose
+    prompt is wrong."""
     assert start(world, config) == 0
     pushed = poison(world, kind)
-    prompt = agents.build_prompt(phase, "t", 9, f"09-{phase}.md", state=recorded_state(world, config))
-    assert f"(based on 'origin/main' at {world.real})" in prompt
-    assert pushed not in prompt
+    state = recorded_state(world, config)
+    roles_with_a_wrong_prompt = []
+    for phase in agents.AGENT_NAMES:
+        prompt = agents.build_prompt(phase, "t", 9, f"09-{phase}.md", state=state)
+        names_the_recorded_commit = f"(based on 'origin/main' at {world.real})" in prompt
+        if not names_the_recorded_commit or pushed in prompt:
+            roles_with_a_wrong_prompt.append(phase)
+    assert roles_with_a_wrong_prompt == []
 
 
 def test_start_records_the_commit_the_base_was_at(world, config, launched):

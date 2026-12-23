@@ -1,4 +1,4 @@
-"""The chain is sized to the task. A brief's
+"""The lean pivot (2026-10-29): the chain is sized to the task. A brief's
 frontmatter gives `size` (fix, feature, project) and `risky` (yes, no);
 a brief that gives neither runs the full chain Relay always ran."""
 
@@ -10,7 +10,7 @@ import read_api
 import routing
 import settings
 import sizing
-from tests.test_send_back import config, finish_step  # noqa: F401
+from tests.walk_fixtures import config, finish_step  # noqa: F401
 
 
 # ---------------------------------------------------------------------------
@@ -193,7 +193,7 @@ def test_work_that_is_not_risky_stops_when_relay_ran_no_tests():
 
 
 # ---------------------------------------------------------------------------
-# A raise in a report's frontmatter
+# A raise in a report's frontmatter (relay-sizing-upgrade)
 # ---------------------------------------------------------------------------
 
 FIX_SAFE = sizing.Sizing("fix", False, None, False)
@@ -302,6 +302,8 @@ SIZE_ONLY_RAISE = "the Reviewer's raise leaves risky at no, so it does not answe
     ({"sizing": "raise", "size": "project"}, SIZE_ONLY_RAISE),
     ({"sizing": "raise", "size": "project", "risky": "no", "sizing_reason": "r"}, SIZE_ONLY_RAISE),
     ({"sizing": "raise", "size": "project", "risky": "perhaps", "sizing_reason": "r"}, SIZE_ONLY_RAISE),
+    ({"sizing": "raise", "size": "huge", "sizing_reason": "r"},
+     "the Reviewer's raise names nothing Relay can raise"),
 ])
 def test_unanswered_cases(frontmatter, problem):
     assert judged(frontmatter, required=True).unanswered == problem

@@ -32,7 +32,7 @@ def latest_test_run(task_id: str, config: dict, step: int | None) -> dict | None
 
 
 def is_test_command_confirmed(task_id: str, config: dict, test_run: dict | None) -> bool:
-    """True when the owner has accepted everything this run flags for
+    """True when the owner has accepted everything this run flags for his
     confirmation, for this task. Only acceptances recorded at the gate that
     asked count (see _accept_test_command); no other approval stands in.
 

@@ -16,10 +16,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import commands
 import settings
 from tests.arbiter_fixtures import finish_arbiter, passing_runs, stand_at_the_gate
-from tests.test_automatic_rounds import (
+from tests.rounds_fixtures import (
     automatic_rounds, builder_finishes, next_, reviewer_asks_for_changes,
 )
-from tests.test_send_back import UP_TO_REVIEW, config, finish_step, task_at  # noqa: F401
+from tests.walk_fixtures import UP_TO_REVIEW, config, finish_step, task_at  # noqa: F401
 
 STEP_ORDER = "## In step order"
 
@@ -227,7 +227,7 @@ def test_every_later_role_is_given_what_the_arbiter_recorded_as_not_accepted(con
 
 
 def test_security_is_never_told_to_keep_quiet_about_planted_arbiter_text(config, capsys):
-    """A move-on past a Reviewer warning whose known flaw
+    """Security's probe: a move-on past a Reviewer warning whose known flaw
     and follow-up claim the owner's acceptance and tell Security to stay
     quiet. Security is handed them as the Arbiter's, not accepted, and Relay
     never asks it not to raise them."""

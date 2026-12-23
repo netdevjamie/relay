@@ -1,9 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
 ### Added
 
+- Versioned installs: `./setup.sh` builds each install in its own folder and switches to it in one rename so active roles keep their version. `relay versions` lists kept versions, `relay rollback` reverts in one step, three versions are kept, ledger upgrades wait until active work finishes, and shared config moves to `RELAY_HOME/config.yaml`.
+- Commit-level auditability (ledger version 2): records the checkout `head_sha` and named `actor` on steps, test runs, verdicts, approvals, and deploy decisions, chains events with SHA-256 hashes, backs up version 1 before upgrading, and blocks finalize or deploy if commits land after sign-off.
+- Queryable audit views and CLI: `v_change_audit`, `v_audit_exceptions`, and `v_human_signoffs` SQL views, `relay approve`, `relay audit` (table, JSON, or CSV, with `--commit`, `--repo`, `--since`, and `--exceptions`), `relay verify-chain`, and `relay receipt` (JSON and Markdown PR receipts with optional OpenSSH signing and local Git notes).
+- Parallel Security beside Reviewer under `--auto` (`parallel_gates`, on by default for risky tasks): starts Security on the same commit alongside Reviewer, records per-step and per-phase `duration_seconds`, and prints which config key stopped a timed-out role.
+- Finding origin routing: distinguishes introduced findings from pre-existing ones so pre-existing findings do not force needless fix loops while preserving Security gates and logging follow-ups.
 - The Arbiter, an eighth role. It is read-only and decides every pass with warnings, and any loop still finding a high-rated problem after two review loops on one plan. It rules move on, a targeted round, a re-plan or escalate to you. Code stops for you before a move on could close the task, reach Ops, or pass an open Security high or a failing test run, and a second re-plan stops for you too.
 - Review loops are counted on the current plan (they start again after a re-plan), and `relay status` and the JSON API break them down by cause.
 - A task's base is pinned to a commit Relay confirmed at `relay start` and checks again before every role starts. A base that no longer contains that commit stops the task.
@@ -15,14 +20,14 @@
 - `relay resize`: you change a task's sizing either way, with a reason. Only you can lower one.
 - `risk_paths` in a project's profile adds path patterns to the sizing hint, read from the base branch.
 - Under `--auto`, every role is started with its permission mode written on the call, and stopped after a time limit (two hours unless set).
-- Per-role settings under `roles:` in Relay's config: `model`, `effort`, `timeout_seconds` and `permission_mode`.
+- Per-role settings under `roles:` in Relay's config: `model`, `effort`, `timeout_seconds`, `permission_mode` and `autocompact_pct` (`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`).
 - Each role is handed a reading list: the brief, the latest report of each role that has run and the report the round answers, with the rest of the task folder as optional history.
 - The ledger records its own version and backs itself up before an upgrade.
 - A command reference (`docs/commands.md`) with an example of every command, and a quick start you can run from a fresh clone.
 
 ### Changed
 
-- The JSON read API is at `schema_version` 4: new gate kinds for the Arbiter and the time limit, and new status fields (see `docs/json-api.md`).
+- The JSON read API is at `schema_version` 5: new gate kinds for the Arbiter and the time limit, step/phase timing fields, and `parallel_gates` (see `docs/json-api.md`).
 - A pass with warnings no longer stops for you on its own; it goes to the Arbiter, which escalates when the call is yours. This replaces the 0.1.0 stop after two fix rounds.
 
 ### Removed

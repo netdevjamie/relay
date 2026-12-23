@@ -20,18 +20,18 @@ import relay
 from tests.cli_edge import run_relay
 import run_state
 import settings
-from tests.test_agent_dispatch import record_commands
-from tests.test_automatic_rounds import builder_finishes, next_, next_from_the_command_line
-from tests.test_gate_card import (
+from tests.role_launch_fixtures import record_commands
+from tests.rounds_fixtures import builder_finishes, next_, next_from_the_command_line
+from tests.gate_fixtures import (
     GATES, SECURITY_DONE, at_accept_close, at_approval, at_deploy, at_paused,
     at_retry_limit, deploying,
 )
 
-from tests.test_send_back import UP_TO_REVIEW, config, finish_step, task_at  # noqa: F401
+from tests.walk_fixtures import UP_TO_REVIEW, config, finish_step, task_at  # noqa: F401
 from tests.arbiter_fixtures import finish_arbiter, stand_at_the_gate
 
 NOTE = "Fix the parser only."
-# The gates test_gate_card.py walks to by standing at them, as a `relay next`
+# The gates gate_fixtures.py walks to by standing at them, as a `relay next`
 # from before the Arbiter left them, rather than by running `relay next`.
 STANDING_GATES = ("approval", "approval to done", "fix_rounds")
 
@@ -45,12 +45,13 @@ def events(task_id) -> list[dict]:
 
 
 def recorded(task_id, config) -> tuple[list[dict], dict]:
-    """The ledger's events and the run state, without times and without
-    the task's own name, so two tasks walked the same way compare equal."""
+    """The ledger's events and the run state, without times (how long a
+    step took among them) and without the task's own name, so two tasks
+    walked the same way compare equal."""
     def same_for_any_task(value):
         if isinstance(value, dict):
             return {key: same_for_any_task(item) for key, item in value.items()
-                    if key not in ("timestamp", "created", "updated", "task_id")}
+                    if key not in ("timestamp", "created", "updated", "task_id", "duration_seconds")}
         if isinstance(value, list):
             return [same_for_any_task(item) for item in value]
         return value.replace(task_id, "<task>") if isinstance(value, str) else value

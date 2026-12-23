@@ -25,8 +25,9 @@ import run_state
 import settings
 from settings import VALID_PHASES, VALID_STATUSES, VALID_VERDICTS
 from tests.arbiter_fixtures import finish_arbiter
-from tests.test_send_back import (  # noqa: F401  (config is a fixture)
-    UP_TO_REVIEW, config, finish_step, task_at, the_arbiter_escalates,
+from tests.walk_fixtures import (  # noqa: F401  (config and files_config are fixtures)
+    UP_TO_REVIEW, config, files_config, finish_step, start_on_files, task_at,
+    the_arbiter_escalates,
 )
 
 
@@ -143,18 +144,6 @@ def history_verdicts(task_id: str, config: dict) -> list[tuple]:
             for entry in run_state.load_run_state(task_id, config)["history"]]
 
 
-@pytest.fixture
-def files_config(config):
-    return dict(config, persistence_backend="files")
-
-
-def start_on_files(task_id: str, files_config: dict) -> None:
-    task_dir = settings.TASKS_DIR / task_id
-    task_dir.mkdir(parents=True)
-    (task_dir / "brief.md").write_text("# Brief\n")
-    assert commands.cmd_start(task_id, auto=False, config=files_config) == 0
-
-
 def test_on_files_a_report_claiming_a_step_that_does_not_exist_keeps_its_verdict(files_config,
                                                                                   capsys):
     """The Designer's 01-designer.md says `step: 9`. Its verdict goes on
@@ -238,7 +227,8 @@ def test_record_verdict_sets_the_steps_verdict(conn):
                        created_at="2026-11-20T00:00:00Z")
     assert steps_rows(conn, "t")[0][2] is None
     db.record_verdict(conn, "t", step=1, phase="reviewer", verdict="approved")
-    assert steps_rows(conn, "t")[0][2] == "approved"
+    # The verdict lands on the step's own row; no second row is added.
+    assert steps_rows(conn, "t") == [(1, "reviewer", "approved", "01-reviewer.md")]
 
 
 def test_record_verdict_refuses_a_step_that_is_not_there_or_of_another_phase(conn):
@@ -254,11 +244,18 @@ def test_record_verdict_refuses_a_step_that_is_not_there_or_of_another_phase(con
 
 
 def test_record_retry_adds_one_retry_event(conn):
+    """The count is read from the retry events, one per call, and a phase
+    that was not retried stays at zero."""
     db.create_task(conn, "t")
     assert db.EVENT_RETRY not in event_types(conn, "t")
+    assert db.get_retry_counts(conn, "t")["builder"] == 0
     db.record_retry(conn, "t", phase="builder")
     assert event_types(conn, "t").count(db.EVENT_RETRY) == 1
     assert db.get_retry_counts(conn, "t")["builder"] == 1
+    db.record_retry(conn, "t", phase="builder")
+    assert event_types(conn, "t").count(db.EVENT_RETRY) == 2
+    assert db.get_retry_counts(conn, "t")["builder"] == 2
+    assert db.get_retry_counts(conn, "t")["reviewer"] == 0
 
 
 def test_update_task_writes_state_saved_on_a_status_change(conn):
@@ -347,6 +344,8 @@ def _retry_unknown_phase(connection):
     db.record_retry(connection, "t", phase="not-a-phase")
 
 
+# The only test that holds every recording call to refusing an unknown phase,
+# status or verdict with nothing written. Do not remove it or a row of it.
 @pytest.mark.parametrize("call", [
     _create_unknown_phase, _update_unknown_phase, _update_unknown_status, _dispatch_unknown_phase,
     _verdict_unknown_phase, _verdict_unknown_verdict, _retry_unknown_phase,

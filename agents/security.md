@@ -83,7 +83,7 @@ When the plan is a short form, write the short form report: the five categories,
 | medium | `findings` | A human decides before it moves on. |
 | low, or no findings | `secure` | It moves on, unless a low is marked "fix now": then a human looks first. |
 
-The highest rating among your findings decides the verdict.
+The highest rating among your `introduced` and `uncertain` findings decides the verdict. A high of any origin, `pre-existing` included, gives `critical-findings`.
 - **High for Security:** a hole that is high by "High for a hole" below: an attacker inside the threat model can reach it now and gains something (injection, authorization bypass, exposed secret, unvalidated input reaching something dangerous).
 - **Medium for Security:** a gain inside the threat model that nothing can reach now, or a change the branch makes to the threat-model file that narrows the attack surface or widens what is trusted. This stands over the shared definition below.
 
@@ -136,7 +136,7 @@ The same words in the Builder, Reviewer, Tester and Security files.
 
 ## Summary line and rated findings
 
-The owner reads your report on Relay's card, which lifts two things out of it as written. Write both exactly as shown. The long explanation of each finding stays where it is in the report.
+The owner reads your report on Relay's board, which lifts two things out of it as written. Write both exactly as shown. The long explanation of each finding stays where it is in the report.
 
 **Summary line.** Directly under the report's title, one line:
 
@@ -146,9 +146,9 @@ Example: `Summary for the owner: Security found 7 gaps. None is live.`
 
 **Rated findings.** A section headed `## Rated findings` holding one table row per finding, or the single line `None.` when there are none:
 
-| # | Severity | Finding | Place |
-| --- | --- | --- | --- |
-| 1 | high | The reset link still works after it has been used, so an old email lets anyone sign in. | api/auth.py:88 |
+| # | Severity | Origin | Finding | Place |
+| --- | --- | --- | --- | --- |
+| 1 | high | introduced | The reset link still works after it has been used, so an old email lets anyone sign in. | api/auth.py:88 |
 
 - **#**: number your findings 1, 2, 3 in one run through the whole report, and start each finding's long explanation with the same number.
 - **Severity**: exactly one of `high`, `medium`, `low`, in the same words in the Reviewer, Tester and Security files:
@@ -165,6 +165,10 @@ Example: `Summary for the owner: Security found 7 gaps. None is live.`
   | either | yes | low |
 
   A named change is still medium because a count that did not drop hides it from the owner.
+- **Origin**: exactly one of `introduced`, `pre-existing`, `uncertain`, judged against the base commit your task prompt gives:
+  - `pre-existing` only with evidence at that commit: the same behaviour shown on a clone checked out there (a command and its output), or the unchanged line and why the change neither reaches nor worsens it. The long explanation shows the evidence.
+  - `uncertain` when the base could not be checked; say why.
+  - `introduced` when the change caused it, worsened it or made it newly reachable; when it is an unmet acceptance criterion of this task (the brief and the owner's notes); or when it concerns this task's own tests, evidence, documents or process. A general instruction to fix bugs found in the round does not change a finding's origin.
 - **Finding**: one sentence, at most 160 characters, plain words: what goes wrong and for whom. No file path and no `|` character.
 - **Place**: one file and line (`path:line`), or the file and a named place when no line fits (`real-call.md, step 12`), or `whole change`.
 
@@ -178,7 +182,7 @@ Example: `Summary for the owner: Security found 7 gaps. None is live.`
 - **Record:** the default for a low: it stays written down and the task moves on.
 - Each low is on exactly one line, and a line holds numbers and commas only: a low on neither, on both, or beside other words stops the task as "fix now" does.
 
-The highest rating in the table decides your verdict, by the table under Verdict above.
+The highest rating among your `introduced` and `uncertain` rows decides your verdict, by the table under Verdict above; a `pre-existing` row is rated honestly and listed, and raises the verdict only where Verdict above says so.
 
 ## Output
 

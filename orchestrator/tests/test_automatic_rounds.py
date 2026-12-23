@@ -11,7 +11,6 @@ Every test here builds its own ledger in a temp folder.
 
 import json
 import sys
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -31,7 +30,12 @@ import settings
 from settings import DEFAULT_CONFIG
 from tests.arbiter_fixtures import ESCALATION, finish_arbiter, stand_at_the_gate
 from tests.cli_edge import run_relay
-from tests.test_send_back import (  # noqa: F401
+from tests.rounds_fixtures import (
+    HIGH, NOON, automatic_rounds, builder_finishes, files_backend_task_in_review, next_,
+    next_from_the_command_line, report_a_high, reviewer_asks_for_changes, send_back_at_the_gate,
+    the_arbiter_asks_the_owner,
+)
+from tests.walk_fixtures import (  # noqa: F401
     UP_TO_REVIEW, before_the_stop_card, config, events_of_type, finish_step, task_at,
 )
 
@@ -45,60 +49,12 @@ def the_walks_here_were_written_for_five_fix_rounds(request, monkeypatch):
     if request.cls is not TestTheOwnersNumber:
         monkeypatch.setattr(arbiter, "REVIEW_LOOPS_BEFORE_THE_ARBITER", 5)
 
-NOON = datetime(2026, 10, 7, 12, 0, tzinfo=timezone(timedelta(hours=-4)))
 CLI = settings._CLI_CMD
-
-
-def next_(task_id: str, config: dict) -> None:
-    assert commands.cmd_next(task_id, auto=False, config=config) == 0
-
-
-def next_from_the_command_line(task_id: str, config: dict) -> None:
-    """`relay next`, for a test that asserts how the command line exits."""
-    run_relay(config, "next", task_id)
 
 
 def send_back_from_the_command_line(task_id: str, config: dict) -> None:
     """`relay send-back`, for a test that asserts how the command line exits."""
     run_relay(config, "send-back", task_id)
-
-
-def reviewer_asks_for_changes(task_id: str, config: dict) -> None:
-    """An automatic round: Relay routes the task back to the Builder itself
-    (or stops, at the limit)."""
-    finish_step(task_id, config, "changes_requested")
-    next_(task_id, config)
-
-
-def builder_finishes(task_id: str, config: dict) -> None:
-    finish_step(task_id, config, "ready-for-review")
-    next_(task_id, config)
-
-
-def automatic_rounds(task_id: str, config: dict, rounds: int) -> None:
-    """Start a task and run this many automatic rounds, leaving the Reviewer running."""
-    task_at(task_id, config, UP_TO_REVIEW)
-    for _ in range(rounds):
-        reviewer_asks_for_changes(task_id, config)
-        builder_finishes(task_id, config)
-
-
-def the_arbiter_asks_the_owner(task_id: str, config: dict) -> None:
-    """The Reviewer passes with warnings, the Arbiter is called, and it
-    escalates: the task stops for the owner at the Arbiter's step."""
-    finish_step(task_id, config, "approved_with_warnings")
-    next_(task_id, config)
-    finish_arbiter(task_id, config, "escalate")
-    next_(task_id, config)
-
-
-def send_back_at_the_gate(task_id: str, config: dict, note: str | None = "Fix the warnings.") -> None:
-    """A chosen round: the Arbiter asks the owner at a warnings verdict, and
-    the owner sends the work back. (Since the Arbiter, a warning verdict no
-    longer stops for the owner by itself; an escalation is where the owner
-    still sends finished work back.)"""
-    the_arbiter_asks_the_owner(task_id, config)
-    assert commands.cmd_send_back(task_id, config, note=note) == 0
 
 
 def count(task_id: str, config: dict, phase: str = "builder") -> int:
@@ -112,28 +68,6 @@ def state_of(task_id: str, config: dict) -> tuple[str, str]:
 
 def steps(task_id: str, config: dict) -> list[str]:
     return [entry["phase"] for entry in read_api.status_payload(task_id, config)["history"]]
-
-
-def files_backend_task_in_review(task_id: str, tmp_path, monkeypatch):
-    """A task on the legacy files backend with the Reviewer running. Returns
-    its config and a function that plays the agent and runs `relay next`."""
-    monkeypatch.setattr(settings, "TASKS_DIR", tmp_path / "tasks")
-    files_config = dict(DEFAULT_CONFIG)
-    files_config["human_gates"] = {name: False for name in DEFAULT_CONFIG["human_gates"]}
-
-    def finish(verdict: str, extra_frontmatter: str = "") -> None:
-        """On this backend a step's file name is known only once the file exists."""
-        state = run_state.load_run_state(task_id, files_config)
-        phase, step = state["history"][-1]["phase"], state["history"][-1]["step"]
-        (settings.TASKS_DIR / task_id / agents.artifact_name(phase, step, state)).write_text(
-            f"---\ntask_id: {task_id}\nphase: {phase}\nstep: {step}\n"
-            f"verdict: {verdict}\n{extra_frontmatter}---\n\nBody.\n")
-        next_(task_id, files_config)
-
-    task_at(task_id, files_config, [])
-    for verdict, extra_frontmatter in UP_TO_REVIEW:
-        finish(verdict, extra_frontmatter)
-    return files_config, finish
 
 
 def view_of(task_id: str, config: dict) -> dict:
@@ -411,19 +345,19 @@ class TestTheLedger:
             "worktree_finalized", "migration_override", "historical_note",
             "step_never_delivered", "deploy_decided", "sent_back", "test_run",
             "test_command_accepted", "slept_during_step", "owner_note", "verdict_recorded",
-            # Written at start. An older version reads events only by the types
-            # it asks for, so it passes over this one.
+            # Written at start since 2026-11-07. The installed version reads events
+            # only by the types it asks for, so it passes over this one.
             "sized"}
-        # Written by the Arbiter's steps. An older version reads events only
-        # by the types it asks for, so it passes over these.
+        # Written by the Arbiter's steps since 2026-11-20. The installed version
+        # reads events only by the types it asks for, so it passes over these.
         # (It cannot save a task that holds an Arbiter step at all: a known
         # limit in docs/known-limits.md.)
         arbiter_event_types = {"arbiter_started", "arbiter_ruled", "arbiter_unreadable",
                                "follow_ups_logged"}
-        # The hint after a Builder step and
+        # Written since relay-sizing-upgrade: the hint after a Builder step and
         # what a judging role said of the sizing. Read only by type; older
         # versions pass over them. A change to the sizing is a further `sized`
-        # event, which an older version reads as the latest sizing.
+        # event, which the installed version reads as the latest sizing.
         sizing_event_types = {"risk_hint", "sizing_judged"}
         config["max_retries"] = 1
         automatic_rounds("rollback", config, 1)
@@ -467,8 +401,8 @@ class TestTheLedger:
 
 def installed_version_send_back(task_id: str, config: dict, *, refused_at_the_limit: bool = False) -> None:
     """Write what `relay send-back` wrote before this rule, in the order it
-    wrote it (read from the older code and checked by running it on a
-    scratch ledger).
+    wrote it (read from origin/main at 1affd89 and checked by running that
+    code on a scratch ledger).
 
     Accepted: one save holding `state_saved`, the new Builder step and a
     `retry` event, then a `sent_back` event whose payload also carries
@@ -476,7 +410,7 @@ def installed_version_send_back(task_id: str, config: dict, *, refused_at_the_li
     sets the task `blocked`, then a `sent_back` event marked `true`; no
     step and no `retry` event.
 
-    A save does not work out steps and retries
+    Since relay-ledger-cleanup a save no longer works out steps and retries
     from the state dict, so this writes them with the explicit calls, in
     the order that one save wrote them: the task row (`state_saved`), then
     the step, then the `retry`."""
@@ -664,11 +598,11 @@ class TestWhatTheOwnerReads:
         automatic_rounds("json", config, 1)
         status = read_api.status_payload("json", config)
         assert (status["schema_version"], status["retries"], status["max_retries"]) == (
-            4, {"builder": 1, "reviewer": 0}, 3)
+            5, {"builder": 1, "reviewer": 0}, 3)
         send_back_at_the_gate("json", config)
         status = read_api.status_payload("json", config)
         assert (status["schema_version"], status["retries"], status["max_retries"]) == (
-            4, {"builder": 0, "reviewer": 0}, 3)
+            5, {"builder": 0, "reviewer": 0}, 3)
 
     def test_gate_check_at_the_limit_offers_send_back_before_and_after_the_stop(self, config):
         config["max_retries"] = 1
@@ -686,6 +620,7 @@ class TestWhatTheOwnerReads:
             "send_back_command": f"{CLI} send-back offer", "send_back_recommended": False}
         listed = read_api.list_payload(config)["tasks"][0]
         assert (listed["gate_state"], listed["gate_kind"]) == ("waiting_on_owner", "retry_limit")
+        assert listed["fix_rounds"] is None
 
     @pytest.mark.parametrize("next_has_stopped_it", [False, True])
     def test_a_limit_stopped_task_reads_stopped_never_paused(self, config, next_has_stopped_it):
@@ -780,13 +715,11 @@ class TestWhatTheOwnerReads:
 # ---------------------------------------------------------------------------
 # The tripwire: a high after five review loops calls the Arbiter
 # ---------------------------------------------------------------------------
-# A high past the tripwire goes to the Arbiter, and no stop recommends a
-# send-back by default.
+# Rewritten for the Arbiter (the owner, 2026-11-20): where a high past the
+# tripwire stopped at a fix_rounds gate that recommended a send-back, it now
+# goes to the Arbiter, and no stop recommends a send-back by default.
 
 THRESHOLD = 5
-# The walk from the Reviewer's step to a report of each rating role.
-TO_EACH_RATING_ROLE = {"reviewer": [], "tester": ["approved"], "security": ["approved", "pass"]}
-HIGH = {"reviewer": "changes_requested", "tester": "fail", "security": "critical-findings"}
 
 
 def fix_rounds_by_send_back(task_id: str, config: dict, rounds: int) -> None:
@@ -799,15 +732,6 @@ def fix_rounds_by_send_back(task_id: str, config: dict, rounds: int) -> None:
         builder_finishes(task_id, config)
 
 
-def report_a_high(task_id: str, config: dict, phase: str) -> None:
-    """From the Reviewer's step, pass on to `phase`, which reports a high."""
-    for verdict in TO_EACH_RATING_ROLE[phase]:
-        finish_step(task_id, config, verdict)
-        next_(task_id, config)
-    finish_step(task_id, config, HIGH[phase])
-    next_(task_id, config)
-
-
 def gate_of(task_id: str, config: dict) -> dict:
     return read_api.gate_check_payload(task_id, config)["gate"]
 
@@ -818,10 +742,18 @@ def latest_phase(task_id: str, config: dict) -> str:
 
 class TestTheFixRoundTripwire:
     @pytest.mark.parametrize("phase", list(HIGH))
-    def test_a_high_after_five_review_loops_runs_the_arbiter(self, config, phase):
+    def test_a_high_after_five_review_loops_runs_the_arbiter(self, config, capsys, phase):
         fix_rounds_by_send_back("five", config, THRESHOLD)
         builds_before = steps("five", config).count("builder")
+        capsys.readouterr()
         report_a_high("five", config, phase)
+        out = capsys.readouterr().out
+        artifact = read_api.status_payload("five", config)["latest_step"]["artifact"]
+        assert (f"  Routing: {phase} verdict: {HIGH[phase]}; 5 review loops on this plan, "
+                "so the Arbiter decides\n") in out
+        assert f"\n  Next phase: arbiter\n  Artifact: {artifact}\n" in out
+        assert artifact.endswith("-arbiter.md")
+        assert "HUMAN GATE" not in out and "(recommended)" not in out
         gate = gate_of("five", config)
         assert latest_phase("five", config) == "arbiter"
         assert (gate["state"], gate["kind"]) == ("waiting_on_agent", None)
@@ -934,16 +866,6 @@ class TestTheFixRoundTripwire:
         assert "5 review loops on this plan." in out and "recommended" not in out
         assert read_api.list_payload(config)["tasks"][0]["fix_rounds"] is None
 
-    def test_the_limit_alone_still_stops_as_before_and_lists_nothing(self, config, capsys):
-        """A guard on the retry limit's own stop below the tripwire."""
-        config["max_retries"] = 1
-        automatic_rounds("limit", config, 1)
-        reviewer_asks_for_changes("limit", config)
-        gate = gate_of("limit", config)
-        assert (gate["kind"], gate["send_back_recommended"]) == ("retry_limit", False)
-        assert "fix_rounds" not in gate and "review_loops" not in gate
-        assert read_api.list_payload(config)["tasks"][0]["fix_rounds"] is None
-
     def test_fix_rounds_counts_every_builder_step_whatever_its_verdict(self):
         """A Builder step that changed nothing, or ended `needs-architect`
         or `blocked`, is a round all the same. (Kept: a fix_rounds gate left
@@ -972,18 +894,6 @@ class TestTheFixRoundTripwire:
         tripped = routing.decide_routing(state, "reviewer", "changes_requested", DEFAULT_CONFIG)
         assert (tripped.outcome, tripped.next_phase) == (routing.ROUTE_ADVANCE, "arbiter")
 
-    def test_relay_next_prints_the_arbiter_step_and_the_count_that_called_it(self, config, capsys):
-        fix_rounds_by_send_back("printed", config, THRESHOLD)
-        capsys.readouterr()
-        reviewer_asks_for_changes("printed", config)
-        out = capsys.readouterr().out
-        artifact = read_api.status_payload("printed", config)["latest_step"]["artifact"]
-        assert ("  Routing: reviewer verdict: changes_requested; 5 review loops on this plan, "
-                "so the Arbiter decides\n") in out
-        assert f"\n  Next phase: arbiter\n  Artifact: {artifact}\n" in out
-        assert artifact.endswith("-arbiter.md")
-        assert "HUMAN GATE" not in out and "(recommended)" not in out
-
 
 def test_a_standing_fix_rounds_gate_says_how_many_fix_rounds_have_run_and_recommends_nothing(
         config, capsys):
@@ -1010,20 +920,22 @@ def test_a_standing_fix_rounds_gate_says_how_many_fix_rounds_have_run_and_recomm
 
 
 class TestTheOwnersNumber:
-    """The owner's number, two review loops, is when the Arbiter is called."""
+    """The owner's number (2026-11-07: two rounds), now when the Arbiter is called."""
 
     def test_the_arbiter_is_called_at_two(self):
         assert arbiter.REVIEW_LOOPS_BEFORE_THE_ARBITER == 2
 
-    @pytest.mark.parametrize("phase", list(HIGH))
-    def test_a_high_after_two_review_loops_runs_the_arbiter(self, config, phase):
-        fix_rounds_by_send_back("two", config, 2)
-        report_a_high("two", config, phase)
-        assert latest_phase("two", config) == "arbiter"
-        assert state_of("two", config) == ("in_progress", "arbiter")
-
-    @pytest.mark.parametrize("phase", list(HIGH))
-    def test_a_high_after_one_fix_round_goes_back_to_the_builder(self, config, phase):
-        fix_rounds_by_send_back("one", config, 1)
-        report_a_high("one", config, phase)
-        assert state_of("one", config) == ("in_progress", "builder")
+    @pytest.mark.parametrize("rounds, phase, goes_to", [
+        pytest.param(2, phase, "arbiter", id=f"a_high_after_two_review_loops_runs_the_arbiter[{phase}]")
+        for phase in HIGH
+    ] + [
+        pytest.param(1, phase, "builder",
+                     id=f"a_high_after_one_fix_round_goes_back_to_the_builder[{phase}]")
+        for phase in HIGH
+    ])
+    def test_a_high_runs_the_arbiter_after_two_review_loops_and_not_after_one(
+            self, config, rounds, phase, goes_to):
+        fix_rounds_by_send_back("owners", config, rounds)
+        report_a_high("owners", config, phase)
+        assert latest_phase("owners", config) == goes_to
+        assert state_of("owners", config) == ("in_progress", goes_to)

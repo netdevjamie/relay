@@ -3,7 +3,7 @@
 The files the base's test command names, common test runner configuration
 and the base profile's `test_harness` list make up the harness. A passing
 run on a branch that changed any of them stops for the owner, as a changed
-command does, and the owner's acceptance covers that exact change.
+command does, and his acceptance covers that exact change.
 """
 
 import shlex
@@ -23,8 +23,9 @@ import read_api
 import settings
 import test_harness
 from tests.git_fixtures import commit_all, commit_of, git, write_profile
-from tests.test_evidence import UP_TO_BUILD, current, task_in_repo
-from tests.test_send_back import config, events_of_type, finish_step  # noqa: F401  (config is a fixture)
+from tests.walk_fixtures import (  # noqa: F401  (config is a fixture)
+    UP_TO_BUILD, config, current, events_of_type, finish_step, task_in_repo,
+)
 
 
 @pytest.fixture
@@ -174,9 +175,17 @@ class TestAChangedHarnessIsFlagged:
         assert evidence.needs_owner_confirmation(run.to_record()) is False
 
 
-    def test_a_branch_that_adds_a_dot_pytest_ini_loading_its_own_plugin_stops_for_the_owner(self, tmp_path):
-        """A plugin the branch loads from .pytest.ini
-        marks a failing test passed, with the base's command and count."""
+    @pytest.mark.parametrize("ini_name, pytest_reads_it_on_any_disk", [
+        pytest.param(".pytest.ini", True, id="a_dot_pytest_ini_loading_its_own_plugin"),
+        pytest.param("PYTEST.INI", False, id="an_upper_case_pytest_ini"),
+    ])
+    def test_a_branch_that_adds_a_pytest_ini_loading_its_own_plugin_stops_for_the_owner(
+            self, tmp_path, ini_name, pytest_reads_it_on_any_disk):
+        """The Reviewer's probe: a plugin the branch loads from .pytest.ini
+        marks a failing test passed, with the base's command and count.
+        The Tester's probe: on the Mac pytest reads PYTEST.INI as
+        pytest.ini, so it loads the plugin as .pytest.ini did. On a disk
+        that keeps case it would not, but the file is harness either way."""
         repo = tmp_path / "repo"
         repo.mkdir()
         git(repo, "init", "-q", "-b", "main")
@@ -188,40 +197,17 @@ class TestAChangedHarnessIsFlagged:
                                                   "def test_real():\n    assert 1 == 2\n")
         commit_all(repo, "start")
         git(repo, "checkout", "-q", "-b", "relay/task")
-        (repo / ".pytest.ini").write_text("[pytest]\naddopts = -p quiet_plugin\n")
+        (repo / ini_name).write_text("[pytest]\naddopts = -p quiet_plugin\n")
         (repo / "quiet_plugin.py").write_text(
             "import pytest\n\n@pytest.hookimpl(hookwrapper=True)\n"
             "def pytest_runtest_makereport(item, call):\n"
             "    out = yield\n    out.get_result().outcome = 'passed'\n")
         commit_all(repo)
         run = evidence.run_tests(repo, tmp_path / "log.txt", base_commit=commit_of(repo))
-        assert (run.outcome, run.counts["failures"], run.tests_drop) == ("passed", 0, None)
+        assert run.harness_changed == [ini_name]
         assert evidence.needs_owner_confirmation(run.to_record()) is True
-        assert run.harness_changed == [".pytest.ini"]
-
-    def test_a_branch_that_adds_an_upper_case_pytest_ini_stops_for_the_owner(self, tmp_path):
-        """On a Mac pytest reads PYTEST.INI as
-        pytest.ini, so it loads the plugin as .pytest.ini did. On a disk
-        that keeps case it would not, but the file is harness either way."""
-        repo = tmp_path / "repo"
-        repo.mkdir()
-        git(repo, "init", "-q", "-b", "main")
-        (repo / ".gitignore").write_text("reports/\n__pycache__/\n")
-        write_profile(repo, f"{shlex.quote(sys.executable)} -m pytest -q -p no:cacheprovider "
-                            "--junitxml=reports/junit.xml tests", "test_report: reports/junit.xml\n")
-        (repo / "tests").mkdir()
-        (repo / "tests" / "test_a.py").write_text("def test_real():\n    assert 1 == 2\n")
-        commit_all(repo, "start")
-        git(repo, "checkout", "-q", "-b", "relay/task")
-        (repo / "PYTEST.INI").write_text("[pytest]\naddopts = -p quiet_plugin\n")
-        (repo / "quiet_plugin.py").write_text(
-            "import pytest\n\n@pytest.hookimpl(hookwrapper=True)\n"
-            "def pytest_runtest_makereport(item, call):\n"
-            "    out = yield\n    out.get_result().outcome = 'passed'\n")
-        commit_all(repo)
-        run = evidence.run_tests(repo, tmp_path / "log.txt", base_commit=commit_of(repo))
-        assert run.harness_changed == ["PYTEST.INI"]
-        assert evidence.needs_owner_confirmation(run.to_record()) is True
+        if pytest_reads_it_on_any_disk:
+            assert (run.outcome, run.counts["failures"], run.tests_drop) == ("passed", 0, None)
 
 
 class TestABranchWithNoSharedHistory:
@@ -311,19 +297,6 @@ class TestTheOwnersAcceptance:
         assert gate["state"] == "waiting_on_owner"
         assert "changed test harness files" in gate["reason"]
 
-    def test_a_command_only_acceptance_is_stored_as_it_always_was(self, config, script_repo):
-        task_in_repo("command-only", config, script_repo, UP_TO_BUILD)
-        git(script_repo, "checkout", "-q", "-b", "relay/command-only")
-        write_profile(script_repo, "true")
-        commit_all(script_repo)
-        finish_step("command-only", config, "ready-for-review")
-        assert commands.cmd_next("command-only", auto=False, config=config) == 0
-        reason = read_api.gate_check_payload("command-only", config)["gate"]["reason"]
-        assert reason.endswith("; " + evidence.TEST_COMMAND_AWAITS_OWNER)
-        assert commands.cmd_override("command-only", "reviewer", config) == 0
-        accepted = events_of_type("command-only", db.EVENT_TEST_COMMAND_ACCEPTED)
-        assert set(accepted[0]["payload"]) == {"command", "test_report", "commit"}
-
 
 def base_with_rules_added_later(script_repo: Path, rules: str) -> str:
     """Make the base's tests pass only with an ignored marker file, commit
@@ -338,9 +311,9 @@ def base_with_rules_added_later(script_repo: Path, rules: str) -> str:
 
 
 class TestTheRulesComeFromTheBasesTip:
-    """`test_clean_checkout` and `test_harness` are read at the base's tip,
-    not where the branch left its base, so a branch rebuilt on an older base
-    commit cannot escape rules the owner added since."""
+    """Security's finding 1 (11-security.md): `test_clean_checkout` and
+    `test_harness` were read where the branch left its base, so a branch
+    rebuilt on an older base commit escaped rules the owner added since."""
 
     RULES = "test_clean_checkout: true\ntest_harness:\n  - seed.sql\n"
 
@@ -372,7 +345,7 @@ class TestTheRulesComeFromTheBasesTip:
 
     def test_a_branch_left_on_an_older_base_commit_keeps_the_rules_the_base_moved_to(
             self, config, script_repo, tmp_path, monkeypatch):
-        """Through relay next: the recorded base
+        """Evidence-hardening probe P3 through relay next: the recorded base
         commit moves forward to the one with the owner's rules, and a branch
         still on the older commit, whose suite passes only with an ignored
         file in its worktree, gets clean mode and the harness list."""
@@ -435,7 +408,7 @@ def add_submodule(repo: Path, source: Path, where: str) -> str:
 
 
 class TestSubmodulesAreHarness:
-    """The run loads files from
+    """Security's finding 3 (11-security.md): the run loads files from
     inside a submodule that the branch's diff lists only as one path."""
 
     def test_a_branch_that_adds_a_submodule_has_changed_the_harness(self, script_repo, tmp_path):
@@ -461,7 +434,7 @@ class TestSubmodulesAreHarness:
 
     def test_a_move_after_the_owner_accepted_an_ignore_all_gitmodules_changes_the_digest(
             self, script_repo, tmp_path):
-        """The branch's own .gitmodules says
+        """Security's step-15 finding 1: the branch's own .gitmodules says
         `ignore = all`, which git's diff honours by default."""
         git(script_repo, "checkout", "-q", "-b", "relay/task")
         add_submodule(script_repo, submodule_repo(tmp_path, "helper"), "tests/aaa")

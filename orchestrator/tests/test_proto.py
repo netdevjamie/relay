@@ -1,4 +1,4 @@
-"""Prototype mode: `relay proto` builds a
+"""Prototype mode (the owner's idea, 2026-11-07): `relay proto` builds a
 sketch fast inside guardrails, and `relay promote` turns one the owner
 likes into a real task whose spec is the sketch's screenshots. Prototype
 code is never merged."""
@@ -12,7 +12,7 @@ import settings
 import sizing
 
 IDEA = ("A one-tap check-in for crews: the foreman taps a job, the app says who is there, "
-        "and the office sees it on a phone without calling anyone. Wow is no phone calls.")
+        "and James sees it on his phone without calling anyone. Wow is no phone calls.")
 T0 = datetime(2026, 11, 7, 9, 0, tzinfo=timezone.utc)
 
 

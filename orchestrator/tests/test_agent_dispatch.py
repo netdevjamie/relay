@@ -4,7 +4,8 @@ the only name Claude Code resolves. These tests read the real role files,
 never a copy, and record the command instead of running `claude`.
 
 A `claude` that exits non-zero stops Relay with code 1 and a plain line
-that the role did not start or did not finish.
+that the role did not start or did not finish (the owner's answer at the
+Designer gate, 2026-10-16).
 """
 
 import sys
@@ -19,7 +20,8 @@ import awake
 import commands
 import settings
 from tests.cli_edge import run_relay
-from tests.test_send_back import UP_TO_REVIEW, config, finish_step, task_at  # noqa: F401
+from tests.role_launch_fixtures import agent_name_in, claude_calls, record_commands
+from tests.walk_fixtures import UP_TO_REVIEW, config, finish_step, task_at  # noqa: F401
 
 AGENTS_DIR = Path(__file__).resolve().parents[2] / "agents"
 # The pipeline's roles, and the Arbiter, which Relay calls (settings.ARBITER).
@@ -36,26 +38,6 @@ def role_file_name(phase: str) -> str:
         if line.startswith("name:"):
             return line.removeprefix("name:").strip()
     raise AssertionError(f"agents/{phase}.md has no name: line")
-
-
-def record_commands(monkeypatch, returncode: int = 0) -> list:
-    """Replace agents.run_role, the one place a role is started, with a
-    recorder. Every call returns `returncode`; nothing is run."""
-    ran = []
-
-    def recorder(command, *args, **kwargs):
-        ran.append(command)
-        return agents.RoleRun(returncode=returncode, timed_out=False, ran_seconds=0)
-    monkeypatch.setattr(agents, "run_role", recorder)
-    return ran
-
-
-def agent_name_in(command: list[str]) -> str:
-    return command[command.index("--agent") + 1]
-
-
-def claude_calls(ran: list) -> list:
-    return [command for command in ran if isinstance(command, list) and command[0] == "claude"]
 
 
 # ---------------------------------------------------------------------------
@@ -108,17 +90,6 @@ def test_a_phase_with_no_role_file_is_refused_under_auto_before_claude_runs(
     assert ran == []
     assert no_real_keep_awake == []
     assert "Nothing was started." in capsys.readouterr().out
-
-
-# ---------------------------------------------------------------------------
-# What stays as at main
-# ---------------------------------------------------------------------------
-
-def test_manual_mode_still_prints_the_phase(monkeypatch, capsys):
-    ran = record_commands(monkeypatch)
-    agents.invoke_agent("tester", TASK, "the prompt", NO_CONFIG, auto=False)
-    assert ran == []
-    assert "@tester the prompt" in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------------------

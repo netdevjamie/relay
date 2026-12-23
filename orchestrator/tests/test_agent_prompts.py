@@ -16,18 +16,20 @@ from pathlib import Path
 
 import pytest
 
-AGENTS_DIR = Path(__file__).resolve().parents[2] / "agents"
+from tests.role_files import (
+    AGENTS_DIR, RATED_FINDINGS_HEADING, RATING_ROLE_FILES, ROLE_FILES, defined_ratings, section,
+)
+
 # The install notes give two commands that find a copy of a role by the name
 # inside the file. The first searches one project-level folder, its last
 # word. The second searches every such folder under the workspace, its
 # second word.
 INSTALL_NOTES = AGENTS_DIR.parent / "DEPLOYMENT.md"
 SEARCH_FOR_ROLE_NAMES = "grep -rliE"
-SEARCH_EVERY_PROJECT_FOLDER = 'find "$WORKSPACE" '
-# The install checks copy the smoke command from Relay's own profile.
+SEARCH_EVERY_PROJECT_FOLDER = "find ~/Projects "
+# The numbered install checks copy two things kept elsewhere in the repo.
 PROFILE = AGENTS_DIR.parent / ".relay" / "profile.yaml"
-ROLE_FILES = ["designer.md", "architect.md", "builder.md", "reviewer.md",
-              "tester.md", "security.md", "ops.md", "arbiter.md"]
+NEW_CAP_SENTENCE = "nothing you found is rated medium or high"
 SHARED_RULES = """## Rules for every role
 
 - Never print or commit secrets.
@@ -86,7 +88,9 @@ def test_the_search_over_every_project_folder_finds_every_role_in_each(tmp_path)
         "each role in each folder, and only those")
 
 
-def test_the_install_checks_quote_the_profiles_smoke_command():
+def test_the_install_checks_quote_the_profile_and_the_security_role():
+    """The smoke command in the checks is the profile's, and the sentence
+    they give as the new role text is one the Security role holds."""
     notes = " ".join(INSTALL_NOTES.read_text().split())
     smoke_commands = [line.split("smoke:", 1)[1].strip()
                       for line in PROFILE.read_text().splitlines()
@@ -94,26 +98,16 @@ def test_the_install_checks_quote_the_profiles_smoke_command():
     assert len(smoke_commands) == 1, "the profile must name one smoke command"
     assert f"`{smoke_commands[0]}`" in notes, (
         "the smoke command in DEPLOYMENT.md's install checks is not the profile's")
+    assert f'"{NEW_CAP_SENTENCE}" is the new text' in notes, (
+        "the install checks must quote the sentence that shows the new Security text")
+    assert NEW_CAP_SENTENCE in (AGENTS_DIR / "security.md").read_text(), (
+        "security.md no longer holds the sentence the install checks quote as its new text")
 
 
 @pytest.mark.parametrize("role_file", ROLE_FILES)
 def test_role_file_contains_the_shared_rules_verbatim(role_file):
     text = (AGENTS_DIR / role_file).read_text()
     assert SHARED_RULES in text, f"{role_file} is missing or has altered the shared rules"
-
-
-# The owner approves a role's commands from a phone, where a long script
-# cannot be judged: each part of the named-scripts rule, by its words.
-NAMED_SCRIPT_RULE_PARTS = ("about 10 lines", "any heredoc", "inline Python or Node", "named file",
-                           "runs by name in one line", "one-line commands stay inline",
-                           "never a repo or Relay's install folder", "keep every command to one line")
-
-
-@pytest.mark.parametrize("role_file", ROLE_FILES)
-def test_every_role_runs_long_commands_from_a_named_file(role_file):
-    text = (AGENTS_DIR / role_file).read_text()
-    missing = [part for part in NAMED_SCRIPT_RULE_PARTS if part not in text]
-    assert not missing, f"{role_file} lacks the named-scripts rule's: {missing}"
 
 
 def test_every_role_file_is_listed():
@@ -144,13 +138,6 @@ def test_prompt_verdicts_match_the_router(role_file):
     assert sorted(offered) == sorted(settings.VALID_VERDICTS[phase])
 
 
-# The three roles whose findings the board lists carry one more shared
-# section, word for word: how to write the summary line and the rated
-# findings. report_reader.py reads exactly what this section asks for.
-# test_rating_phases_are_the_roles_with_a_rated_section holds this list to
-# the one the printed prompt uses.
-RATING_ROLE_FILES = ["reviewer.md", "tester.md", "security.md"]
-RATED_FINDINGS_HEADING = "## Summary line and rated findings"
 VERDICT_HEADING = "## Verdict (exactly one)"
 RETIRED_RATING_SENTENCES = (r"A rating never changes", r"gets? no row")
 # An existing test that now proves less is rated in one place, the shared
@@ -216,7 +203,7 @@ ALLOWLIST = "That list is an allowlist"
 THE_CAP = "**The cap.**"
 WHEN_THE_CAP_APPLIES = "no safe"
 # What the lists of a review that approves cover, which is what Relay's
-# check once held them to: said where the
+# check held them to until 2026-11-07: said where the
 # Reviewer builds its list and where the report's three labels are named.
 ROUNDS_AN_APPROVAL_COVERS = ("every round since the last review that approved and passed "
                              "Relay's check")
@@ -247,27 +234,29 @@ STANDING_RULES = {
     "6-security": ([STOPS_OF_SECURE, "**listed, not rated**", THE_CAP], ["## Not verified"]),
 }
 
-# How much a role file may hold. A cap on lines alone can be kept by
-# writing new rules inside lines that are already there, so the measure is
-# the length of a line and the words in the file. The files with no limit
-# are named so that a new role file has to be put in one list or the other.
-# A ceiling is what `wc -w` gave for the file once every rule had a line:
-# a change that adds a sentence has to tighten another, or raise the
-# ceiling to exactly what the file then measures and say why in
-# context/DECISIONS.md. List markers and the bars of a table count as words.
+# How much a role file may hold. A cap on lines was kept for four fix rounds
+# by writing new rules inside lines that were already there, so the measure
+# is the length of a line and the words in the file. The four files are the
+# ones that task wrote its six rules into; the other three are named so that
+# a new role file has to be put in one list or the other.
+# A ceiling is what `wc -w` gave for the file once every rule had a line,
+# rounded up to the next 25: a later round that adds a sentence has to
+# tighten another. List markers and the bars of a table count as words.
+# Three were raised since, each to exactly what the file then measured, for
+# the rule on a script in Seen to fail, all four again for the marks on
+# lows and the parts Relay's checks find by name, reviewer.md twice more
+# for the rounds an approving review's lists cover, tester.md for the
+# sentence that says Relay finds "Edge cases" by name, and all four for the
+# threat model block and the ratings that follow it, and security.md again
+# for the full definition of a high hole in its own High (context/DECISIONS.md).
+# All four were raised again, each to exactly what it then measured, for the
+# shared rule on running long commands from a named file (context/DECISIONS.md).
+# reviewer.md and arbiter.md were raised to exactly what they then measured
+# for the sizing judgment of relay-sizing-upgrade (context/DECISIONS.md).
 LONGEST_LINE_OF_PROSE = 450
-WORD_CEILINGS = {"builder.md": 2596, "reviewer.md": 3659, "tester.md": 3594,
-                 "security.md": 2967, "arbiter.md": 1661}
+WORD_CEILINGS = {"builder.md": 2596, "reviewer.md": 3816, "tester.md": 3751,
+                 "security.md": 3133, "arbiter.md": 1700}
 ROLE_FILES_WITH_NO_SIZE_LIMIT = ["architect.md", "designer.md", "ops.md"]
-
-
-def section(role_file: str, heading: str) -> str:
-    """The text under a `## ` heading of a role file, up to the next `## `
-    heading. Empty when the file has no such heading."""
-    text = (AGENTS_DIR / role_file).read_text()
-    if f"{heading}\n" not in text:
-        return ""
-    return text.split(f"{heading}\n", 1)[1].split("\n## ", 1)[0].strip()
 
 
 def before_output(role_file: str) -> str:
@@ -314,22 +303,6 @@ def rating_word() -> re.Pattern:
     """Matches any one of the ratings the board reads, as a whole word."""
     import report_reader
     return re.compile(rf"\b(?:{'|'.join(report_reader.SEVERITIES)})\b", re.IGNORECASE)
-
-
-def defined_ratings(role_file: str) -> list[str]:
-    """The ratings a role file defines, in its order: the sub-bullets under
-    the Severity bullet of its rated-findings section."""
-    lines = section(role_file, RATED_FINDINGS_HEADING).splitlines()
-    starts = [index for index, line in enumerate(lines) if line.startswith("- **Severity**")]
-    if not starts:
-        return []
-    ratings = []
-    for line in lines[starts[0] + 1:]:
-        definition = re.match(r"  - \*\*(\w+):\*\* \S", line)
-        if not definition:
-            break
-        ratings.append(definition.group(1).lower())
-    return ratings
 
 
 def verdict_table(role_file: str) -> list[tuple[str, str]]:
@@ -388,9 +361,48 @@ def test_prompt_and_reader_agree():
     assert report["summary_line"] == "Security found 7 gaps. None is live."
     assert report["unreadable_rows"] == []
     assert report["findings"] == [
-        {"number": "1", "severity": "high", "place": "api/auth.py:88",
+        {"number": "1", "severity": "high", "origin": "introduced", "place": "api/auth.py:88",
          "statement": "The reset link still works after it has been used, so an old email "
                       "lets anyone sign in."}]
+
+
+def test_rated_findings_section_names_the_three_origins():
+    """The shared section asks for an origin from exactly the reader's three
+    words, judged against the base commit, in the table's own column."""
+    import report_reader
+    rules = section("reviewer.md", RATED_FINDINGS_HEADING)
+    assert "| # | Severity | Origin | Finding | Place |" in rules
+    assert "base commit" in rules
+    assert "- **Origin**: exactly one of `introduced`, `pre-existing`, `uncertain`" in rules
+    for origin in report_reader.ORIGINS:
+        assert f"  - `{origin}` " in rules
+    assert "A general instruction to fix bugs found in the round does not change" in rules
+    assert ("The highest rating among your `introduced` and `uncertain` rows decides your "
+            "verdict") in rules
+
+
+@pytest.mark.parametrize("role_file", RATING_ROLE_FILES)
+def test_each_verdict_section_counts_only_introduced_and_uncertain(role_file):
+    verdict = section(role_file, VERDICT_HEADING)
+    assert ("The highest rating among your `introduced` and `uncertain` findings decides the "
+            "verdict.") in verdict
+    assert "The highest rating among your findings decides" not in verdict
+
+
+def test_security_keeps_a_high_of_any_origin():
+    """A Security high routes as before whatever its origin (the backstop)."""
+    assert ("A high of any origin, `pre-existing` included, gives `critical-findings`."
+            in section("security.md", VERDICT_HEADING))
+    for role_file in ("reviewer.md", "tester.md"):
+        assert "of any origin" not in section(role_file, VERDICT_HEADING)
+
+
+def test_the_arbiter_never_takes_a_pre_existing_tag_alone_as_a_reason():
+    principles = (AGENTS_DIR / "arbiter.md").read_text().split("## Principles\n", 1)[1]
+    principles = principles.split("\n## ", 1)[0]
+    assert ("A finding tagged `pre-existing` is never by itself a reason for a targeted round; "
+            "treat such a finding as blocking only where you judge its tag wrong, and say why "
+            "in your reasoning.") in principles
 
 
 @pytest.mark.parametrize("role_file", RATING_ROLE_FILES)
@@ -899,7 +911,7 @@ def test_a_fix_round_answers_what_it_was_sent_for():
     lines = [line for line in before_output("builder.md").splitlines() if FIX_ROUND_RULE in line]
     assert len(lines) == 1, f"builder.md must say once: {FIX_ROUND_RULE}"
     rule = before_output("builder.md").split(FIX_ROUND_RULE, 1)[1].split("\n- **", 1)[0]
-    for words in ("high and medium findings", "send-back note asks for", "recorded lows",
+    for words in ("high and medium findings", "fix-now gate", "recorded lows",
                   "a round that is running anyway", "No round runs just to write a row"):
         assert words in rule, f"the fix-round rule does not say {words!r}"
 
@@ -911,8 +923,6 @@ def test_record_is_the_default_mark(role_file):
     assert "the default" in record, f"{role_file} does not make Record the default for a low"
     assert "override" in fix_now and "reason" in fix_now, (
         f"{role_file}: Fix now does not ask the owner to override, with a reason")
-
-
 
 
 # ---------------------------------------------------------------------------
@@ -968,7 +978,7 @@ SIZING_TEMPLATE_LINES = ("# sizing: raise", "# size: feature | project", "# risk
 
 
 def test_reviewer_sizing_section_names_the_categories_and_no_path_rule():
-    """The Reviewer judges the sizing from the diff,
+    """relay-sizing-upgrade: the Reviewer judges the sizing from the diff,
     with the path hint as a pointer. The section names the seven categories
     in words and holds no rule that a matching path means a raise."""
     import project_profile

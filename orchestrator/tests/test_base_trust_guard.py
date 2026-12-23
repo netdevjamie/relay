@@ -23,7 +23,7 @@ import risk_record
 import run_state
 import settings
 from tests.git_fixtures import commit_all, git
-from tests.test_send_back import config  # noqa: F401  (a fixture)
+from tests.walk_fixtures import config  # noqa: F401  (a fixture)
 
 ORCHESTRATOR = Path(__file__).resolve().parent.parent
 

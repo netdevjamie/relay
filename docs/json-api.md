@@ -16,17 +16,18 @@ Front ends display what these return and work nothing out themselves. To change 
 - **Stdout is one JSON document**, nothing else.
 - **Exit code 0** means the answer is in the document. **Exit code 1** means the document is a `relay.error` (or, for `relay profile`, that the profile is missing or invalid). Exit code 2 is a usage error (message on stderr, no JSON).
 - **Fail closed.** If the ledger is missing or corrupt the answer is a `ledger_unavailable` error, never a guess. A front end that enforces anything must treat every error as "not approved".
-- **Versioning.** Every document carries `schema` and `schema_version` (currently `4`). New keys may be added without a version change, so ignore keys you don't know. Renaming or removing a key, or changing what a value means, raises `schema_version`. The table under "Versions" says what each version changed.
+- **Versioning.** Every document carries `schema` and `schema_version` (currently `5`). New keys may be added without a version change, so ignore keys you don't know. Renaming or removing a key, or changing what a value means, raises `schema_version`. The table under "Versions" says what each version changed.
 - `--json` is refused on commands that change state.
 
 ### Versions
 
-| Version | What changed |
-| --- | --- |
-| 1 | The first shapes. |
-| 2 | Two meanings, no key. `retries` counts automatic rounds only, where it counted every loop back, send-backs included. A task stopped at the limit reads as a `retry_limit` gate that offers `send_back_command`, where it read `blocked` with none. |
-| 3 | Keys removed: no `audits` on a status, no `audit` on a list row or a gate, no `process_audit` gate kind, no `relay_found` on a gate. `fix_rounds.lines` is one sentence. |
-| 4 | The Arbiter. A warning verdict (`approved_with_warnings`, `pass_with_concerns`, `findings`) goes to the Arbiter, where it stopped at an `approval` gate for the owner to decide the medium. A high past the tripwire goes to the Arbiter, where it stopped at a `fix_rounds` gate; a `fix_rounds` gate is only one an older Relay left standing. No stop sets `send_back_recommended` by default. `phase` and `next_phase` may be `arbiter`. Three gate kinds are new (`arbiter_escalation`, `arbiter_needs_owner`, `arbiter_unreadable`). A gate may carry `arbiter` and `review_loops`. A status carries `builder_steps`, `arbiter_rulings` and `follow_ups`. |
+| Version | Date | What changed |
+| --- | --- | --- |
+| 1 | | The first shapes. |
+| 2 | 2026-10-07 | Two meanings, no key. `retries` counts automatic rounds only, where it counted every loop back, send-backs included. A task stopped at the limit reads as a `retry_limit` gate that offers `send_back_command`, where it read `blocked` with none. |
+| 3 | 2026-11-07 | Keys removed with the process audit and Relay's checks on a report: no `audits` on a status, no `audit` on a list row or a gate, no `process_audit` gate kind, no `relay_found` on a gate. `fix_rounds.lines` is one sentence. |
+| 4 | 2026-11-20 | The Arbiter. A warning verdict (`approved_with_warnings`, `pass_with_concerns`, `findings`) goes to the Arbiter, where it stopped at an `approval` gate for the owner to decide the medium. A high past the tripwire goes to the Arbiter, where it stopped at a `fix_rounds` gate; a `fix_rounds` gate is only one an older Relay left standing. No stop sets `send_back_recommended` by default. `phase` and `next_phase` may be `arbiter`. Three gate kinds are new (`arbiter_escalation`, `arbiter_needs_owner`, `arbiter_unreadable`). A gate may carry `arbiter` and `review_loops`. A status carries `builder_steps`, `arbiter_rulings` and `follow_ups`. |
+| 5 | 2026-11-23 | Only findings a change introduced can block. A Reviewer or Tester blocking or warning verdict, or a Security `findings`, that rests only on findings its role tagged `pre-existing` is routed as the verdict its other findings give, so a `gate` no longer follows from the role's verdict alone: a gate may carry `reroute`, and its `reason` starts with the sentence that says so. A `follow_ups` item may have `source` `relay` (kind `pre_existing`, with `origin`), which nobody accepted. A history entry carries `routed_as`; a status carries `reroutes`. The role's `verdict` is never rewritten. |
 
 Keys added within version 4, with no version change: `sizing`, `sizing_history`, `risk_hint` and `sizing_judgments` on a status (the sizing hint and `relay resize`), `time_limit_stops` (the time limit on a role), and the harness and Seen to fail keys on a test run (below).
 
@@ -37,7 +38,7 @@ The shapes below are pinned by `orchestrator/tests/test_read_api.py`.
 ```json
 {
   "schema": "relay.list",
-  "schema_version": 4,
+  "schema_version": 5,
   "ok": true,
   "tasks": [
     {
@@ -63,14 +64,14 @@ The shapes below are pinned by `orchestrator/tests/test_read_api.py`.
 }
 ```
 
-Tasks are ordered by `task_id`. `status` is one of `in_progress`, `completed`, `blocked`, `abandoned`. `repo` and the timestamps can be `null` on tasks migrated from before the ledger. `latest_step` is the newest step in brief (see `latest_step` below; a list row leaves out `recorded` and the file), or `null` if the task has none. `automatic_rounds` is set only when `gate_kind` is `retry_limit`: the number of automatic rounds in a row that ran into the stopped phase (what `relay.status` gives in `retries` for the gate's `next_phase`). It is above `max_retries` when the limit was lowered under the task. It is `null` everywhere else. (A new key, so no version change.) `fix_rounds` is set only when the gate holds the list of highs per fix round (the gate key `fix_rounds`, below): the number of fix rounds the task has had. It is `null` everywhere else. (A new key, so no version change.) `time_limit` is the gate key `time_limit` (below) when `gate_kind` is `time_limit`, and `null` everywhere else. (A new key, so no version change.)
+Tasks are ordered by `task_id`. `status` is one of `in_progress`, `completed`, `blocked`, `abandoned`. `repo` and the timestamps can be `null` on tasks migrated from before the ledger. `latest_step` is the newest step in brief (see `latest_step` below; a list row leaves out `recorded` and the file), or `null` if the task has none. `automatic_rounds` is set only when `gate_kind` is `retry_limit`: the number of automatic rounds in a row that ran into the stopped phase (what `relay.status` gives in `retries` for the gate's `next_phase`). It is above `max_retries` when the limit was lowered under the task. It is `null` everywhere else. (Added 2026-10-07; a new key, so no version change.) `fix_rounds` is set only when the gate holds the list of highs per fix round (the gate key `fix_rounds`, below): the number of fix rounds the task has had. It is `null` everywhere else. (Added 2026-10-14; a new key, so no version change.) `time_limit` is the gate key `time_limit` (below) when `gate_kind` is `time_limit`, and `null` everywhere else. (Added 2026-11-20; a new key, so no version change.)
 
 ## `relay.gate-check`
 
 ```json
 {
   "schema": "relay.gate-check",
-  "schema_version": 4,
+  "schema_version": 5,
   "ok": true,
   "task_id": "add-export-button",
   "status": "in_progress",
@@ -119,23 +120,25 @@ The gate says whether the task can move on. It is worked out by the same routing
 | `arbiter_escalation` | The Arbiter asks the owner to decide. `gate.arbiter` holds its question, its choices (each says what Relay runs: send-back, move-to a phase, abort, note) and the one it recommends. `gate.arbiter.needs_owner_because` holds Relay's own warnings, in Relay's words: Security's latest report still holds a high (a Security high since the latest Builder step), Security's latest report holds a high, and Security has not run since the fix (a Builder step came after Security's latest report, which is a high; given only when a choice would close the task or reach Ops, since those skip Security), Relay's latest test run did not pass, Relay's reason that the passing run at the report the Arbiter ruled on awaits the owner's confirmation (a changed test command or report path, changed or unchecked harness files, or fewer tests run, in the words of the approval gate; given only when a choice moves past that report, to a later phase or done, since such a choice starts no Builder step and is not tested again before it), and each choice that would close the task or reach Ops. While any of the first three holds, `recommends` is `null` where the Arbiter recommended a choice that closes or reaches Ops; while the confirmation reason is given, `recommends` is `null` where the Arbiter recommended a choice that moves past that report. Taking such a choice once the reason is given records the owner's acceptance (`test_command_accepted`), as approving at the approval gate does; no other choice or override at an escalation records one. `next_phase` is `null`. | `null` |
 | `arbiter_needs_owner` | The Arbiter's ruling needs the owner's yes: a move-on while Security has reported a high since the latest Builder step or Relay's latest test run did not pass, a move-on that would close the task (`next_phase` `done`) or reach Ops (`next_phase` `ops`), or a second re-plan on the task (`next_phase` the re-plan's target). `gate.arbiter.needs_owner_because` says which, in Relay's words. | `relay override <task> <next_phase>` |
 | `arbiter_unreadable` | Relay could not act on the Arbiter's report: missing, no readable frontmatter, a verdict outside the calls open in its situation, a re-plan target other than the Architect or Designer, a targeted round with no fix list, or an escalation missing its parts. `reason` says which in one line. Nothing moved. For a missing report this gate is shown only once `relay next` has looked; before that the step reads `waiting_on_agent`. | `null` |
-| `risk_unanswered` | The Reviewer had to answer the sizing hint and did not: the hint matched on a task sized `risky: no`, and its report's frontmatter has no `sizing: raise` or `sizing: keep`, an answer Relay cannot read, a keep with no `sizing_reason`, a raise that names nothing Relay can raise, or a raise that leaves the task `risky: no` (a raise of the size alone). `reason` says which. `next_phase` is where the report would otherwise have gone. The owner approves, sends it back, or re-sizes the task with `relay resize` and runs `relay next`. (A new kind, so no version change.) | `relay override <task> <next_phase>` |
+| `risk_unanswered` | The Reviewer had to answer the sizing hint and did not: the hint matched on a task sized `risky: no`, and its report's frontmatter has no `sizing: raise` or `sizing: keep`, an answer Relay cannot read, a keep with no `sizing_reason`, a raise that names nothing Relay can raise, or a raise that leaves the task `risky: no` (a raise of the size alone). `reason` says which. `next_phase` is where the report would otherwise have gone. The owner approves, sends it back, or re-sizes the task with `relay resize` and runs `relay next`. (Added 2026-11-20; a new kind, so no version change.) | `relay override <task> <next_phase>` |
 | `time_limit` | A role Relay started under `--auto` ran past its time limit and was stopped (2 hours unless Relay's config says otherwise). `status` is `blocked`. Nothing moves past the step, even when the stopped role left a report with a verdict. `next_phase` is the stopped phase. The owner starts it again (`relay override <task> <next_phase>`), moves the task with `relay override`, or aborts. | `null` |
 | `blocked` | The task's `status` is `blocked` and neither limit is why: it is paused. The owner decides how to continue (`relay override`, `relay abort`). | `null` |
 
 `kind`, `next_phase`, `approve_command` and `send_back_command` are `null` when they don't apply. `reason` is a sentence for people; don't parse it.
 
 
-`fix_rounds` is in the gate only at a `fix_rounds` gate left standing from before the Arbiter (since version 4; before, also at a `retry_limit` gate the tripwire shared). It is `{ "count", "lines" }`: `count` is the number of fix rounds, and `lines` is one sentence for people saying how many have run and that the latest report still asks for fixes (since version 3; before, a line per round named the highs its reports held).
+`fix_rounds` (added 2026-10-14) is in the gate only at a `fix_rounds` gate left standing from before the Arbiter (since version 4; before, also at a `retry_limit` gate the tripwire shared). It is `{ "count", "lines" }`: `count` is the number of fix rounds, and `lines` is one sentence for people saying how many have run and that the latest report still asks for fixes (since version 3; before, a line per round named the highs its reports held).
 
 
 `send_back_command` is set at `approval`, `owner_decision`, `risk_unanswered` and the three `arbiter_` gates, where there is finished work to accept or reject (from an Arbiter's step it goes to the Builder), and at a `retry_limit` or `fix_rounds` gate, where it runs one more round in `next_phase`. It is `null` everywhere else; `relay send-back` refuses anywhere it is not offered. At an `approval` gate the owner has two answers. `approve_command` accepts the work and moves on. `send_back_command` returns it for more work: to the Builder when the Reviewer, Tester or Security raised something, otherwise to the phase that wrote it (a brief to the Designer, a plan to the Architect). `send_back_recommended` is `true` only at a warnings gate left standing from before the Arbiter (version 4); no stop Relay makes now sets it. Sending back is recorded in the ledger as its own event, never as an approval. It is the owner's decision, so the limit never refuses it, it is not counted in `retries`, and it sets the count for the phase the work goes to back to 0. An optional note for the next agent goes on the command line: `relay send-back <task> --note "what to change"`.
 
 `review_loops` (version 4) is in the gate only at a `retry_limit` gate where the limit stopped a route the Arbiter would otherwise have taken: the number of review loops on the current plan (Builder steps that followed a Reviewer, Tester or Security report since the latest re-plan). Such a stop recommends nothing.
 
+`reroute` (version 5) is in any gate worked out from a report Relay routed as a lower verdict because its blocking findings were all tagged `pre-existing`: the same shape as an entry of the status's `reroutes`, without `timestamp`. Such a report goes on where its other findings send it; where that would close the task or reach Ops it stops at an `approval` gate instead. A report whose origins Relay could not read routes as before, and its `reason` ends "origins not read: ..." when it tags or names a pre-existing finding.
+
 `arbiter` (version 4) is in the gate at a gate the Arbiter's step stopped at (and at an `approval` gate a move-on reached): `{ "step", "report", "situation", "decision", "reason", "replan_to", "fix", "do_not_reopen", "follow_ups", "known_flaws", "question", "choices", "recommends", "needs_owner_because", "problem" }`. `situation` is `loop` or `warning`; `decision` is `move-on`, `targeted-round`, `re-plan`, `escalate`, or `null` when Relay could not act on the report (`problem` says why). Each of `choices` is `{ "name", "says", "does", "phase" }`, named `arbiter-1` and on, and `relay decide` takes that name. `recommends` is `accept`, a choice's name, or `null`; it is the only recommendation a card shows. Every string in `reason`, the lists, `question` and `says` is the Arbiter's words: untrusted role text, never Relay's or the owner's. `needs_owner_because` and `problem` are Relay's words.
 
-`time_limit` (a new key, so no version change) is in the gate only at a `time_limit` gate: `{ "phase", "step", "limit_seconds", "ran_seconds", "report_left", "report" }`. `limit_seconds` is the limit the role had and `ran_seconds` how long it ran, both counted in time the Mac was awake. `report_left` is `true` when a report file exists for the step; `report` is its file name, or `null`. That report is never read for the gate and nothing is routed on it, though `latest_step` may still show the verdict written in it, with `recorded: false`.
+`time_limit` (added 2026-11-20; a new key, so no version change) is in the gate only at a `time_limit` gate: `{ "phase", "step", "limit_seconds", "ran_seconds", "report_left", "report" }`. `limit_seconds` is the limit the role had and `ran_seconds` how long it ran, both counted in time the Mac was awake. `report_left` is `true` when a report file exists for the step; `report` is its file name, or `null`. That report is never read for the gate and nothing is routed on it, though `latest_step` may still show the verdict written in it, with `recorded: false`.
 
 A `blocked` task never reads as `ready`, whatever its latest verdict says, and `relay next` refuses it until the owner runs `relay override` or `relay abort`, or, when the limit on automatic rounds stopped it, `relay send-back`. A time-limit stop is cleared by `relay override` (start the role again, or move the task) or `relay abort`. Only act on `ready`; treat every other state, and every error, as "do not proceed".
 
@@ -145,7 +148,7 @@ The newest step, or `null` if the task has none. `verdict` is `null` until the a
 
 ### `approvals`
 
-Owner approvals recorded in the ledger, oldest first: `{ "phase", "next_phase", "method", "note", "timestamp" }`. `note` is what the owner said while approving, or `null`. `phase` is the phase the task was in when the owner approved; `method` is how: `override`, or, in a ledger from an older Relay, `go-on` or `pause` at a process audit's gate (with `phase` `auditor`). Neither `go-on` nor `pause` sets a count back. This is a record of what the owner did; it does not yet tie an approval to a commit or a deploy target.
+Owner approvals recorded in the ledger, oldest first: `{ "phase", "next_phase", "method", "note", "timestamp" }`. `note` is what the owner said while approving, or `null`. `phase` is the phase the task was in when the owner approved; `method` is how: `override`, or, in a ledger from before 2026-11-07, `go-on` or `pause` at a process audit's gate (with `phase` `auditor`). Neither `go-on` nor `pause` sets a count back. This is a record of what the owner did; it does not yet tie an approval to a commit or a deploy target.
 
 ## `relay.status`
 
@@ -154,7 +157,7 @@ Everything about one task: the `gate`, `latest_step` and `approvals` objects des
 ```json
 {
   "schema": "relay.status",
-  "schema_version": 4,
+  "schema_version": 5,
   "ok": true,
   "task": {
     "task_id": "add-export-button",
@@ -172,8 +175,8 @@ Everything about one task: the `gate`, `latest_step` and `approvals` objects des
   "retries": { "builder": 0, "reviewer": 0 },
   "max_retries": 3,
   "history": [
-    { "step": 1, "phase": "designer", "verdict": null, "timestamp": "2026-10-03T14:00:00Z",
-      "artifact": "01-designer.md" }
+    { "step": 1, "phase": "designer", "verdict": null, "routed_as": null,
+      "timestamp": "2026-10-03T14:00:00Z", "artifact": "01-designer.md" }
   ],
   "latest_step": {},
   "gate": {},
@@ -235,6 +238,8 @@ Everything about one task: the `gate`, `latest_step` and `approvals` objects des
 
 `follow_ups` (version 4) lists what was accepted and logged on the task, oldest first: `{ "step", "report", "source", "kind", "text", "severity", "timestamp" }`. `source` is `arbiter` (a routed ruling's `follow_up` and `known_flaw` items) or `owner` (findings the owner accepted and logged with `relay decide ... accept-and-log`, `kind` `finding` or the Arbiter's kinds). Every later agent is given them: the owner's as accepted and logged, the Arbiter's apart, as recorded by the Arbiter and not accepted by the owner, never with a request not to raise them. `text` is role text. The files backend keeps no events, so these three lists are empty there.
 
+Since version 5, `follow_ups` also holds what Relay recorded from a role's own tag: `source` `relay`, `kind` `pre_existing`, with `severity` and `origin` (`pre-existing`), one item per medium or high finding of a report Relay routed past them. Nobody accepted these: later agents get them under their own heading, as raised again whenever the change causes, worsens or newly reaches one. `reroutes` lists each such report, oldest first: `{ "step", "phase", "report", "verdict", "routed_as", "logged", "sentence", "timestamp" }`. `verdict` is the role's own; `routed_as` is the verdict Relay routed on; `logged` holds the recorded findings, each `{ "number", "severity", "origin", "text" }`, `text` role text; `sentence` is Relay's words. A `history` entry's `routed_as` is that verdict for the step, or `null`. Tasks already in flight when version 5 was installed: a step routed before it is never read again, and a report with no origin column routes on its verdict as before. The files backend keeps no events, so it has none.
+
 `sizing`, `sizing_history`, `risk_hint` and `sizing_judgments` (new keys within version 4) say how big and how risky the task is, how that changed, and why:
 
 ```json
@@ -264,7 +269,11 @@ Everything about one task: the `gate`, `latest_step` and `approvals` objects des
 
 `sizing_judgments` lists what each Reviewer's or Arbiter's report said of the sizing, where it answered (`raise` or `keep`), asked for something Relay refused (`refused`: a value outside the allowed words; `lowered`: a lowering, which only the owner may make), or did not answer a hint it had to (`unanswered`, Relay's words). `reason` is the role's words. `hint` is the categories and counts of the hint it answered. The files backend keeps no events, so `risk_hint` is `null` and `sizing_judgments` is empty there.
 
-`time_limit_stops` lists every time a role's time limit stopped it, oldest first: `{ "phase", "step", "limit_seconds", "ran_seconds", "stopped_at" }`. The files backend keeps no events, so it is always empty there. (A new key within version 4.)
+`time_limit_stops` lists every time a role's time limit stopped it, oldest first: `{ "phase", "step", "limit_seconds", "ran_seconds", "limit_source", "stopped_at" }`. `limit_source` is the config key the limit came from (`roles.<role>.timeout_seconds`, `agent_timeout_seconds`) or `Relay's default`; it is `null` on a stop recorded before 2026-12-23. The files backend keeps no events, so it is always empty there. (A new key within version 4.)
+
+Step timing (added 2026-12-23; new keys, so no version change). Each `history` entry has `duration_seconds`: whole seconds from the step's dispatch to its report being written, or `null` for an open step, a step from before timing was recorded, and every step on the files backend. It includes any time the Mac slept (`interruptions`). For a Security step taken from a run beside the Reviewer it is how long that run took. `phase_seconds` adds the timed steps up per phase, `{ "<phase>": seconds }`, in the order each phase first ran.
+
+`parallel_gates` (added 2026-12-23; a new key, so no version change) lists what Relay recorded about Security run beside the Reviewer under `--auto`, oldest first. Every record has `what`, `phase` (`security`), `beside_step` (the Reviewer's step), `commit` and `recorded_at`. `what` is `ran` (the run ended: `outcome` is `finished`, `timed_out` or `failed`, with `verdict`, `exit_code`, `duration_seconds`, `limit_seconds`, `limit_source` and the holding file as `report`), `adopted` (the report became step `step`, file `report`) or `handed_to_builder` (the Reviewer sent the work back and Security's report held a high, so the Builder was given both). Always empty on the files backend.
 
 `test_runs` lists the test runs Relay made itself, oldest first (`docs/profile.md`, Test evidence). `outcome` is `passed`, `failed`, `timed_out`, `uncommitted`, `profile_broken` or `not_run`. `counts` is `null` when the run wrote no JUnit report; `exit_code` and `duration_seconds` are `null` when nothing was run. `log` is a file name in the task folder. `command_differs_from_base` is `true` when the task's branch changed the test command or report path (or its base branch has no profile); a passing run then waits at an `approval` gate until the owner has accepted that command once. `base_command` is the test command the branch started from, or `null`. A `failed` run can have `exit_code` 0: it exited 0 but ran 0 tests, or did not write the report its profile names; `reason` says which.
 
@@ -288,7 +297,7 @@ One thing a gate cannot know in advance: while a Builder or Tester verdict is wa
 ```json
 {
   "schema": "relay.profile",
-  "schema_version": 4,
+  "schema_version": 5,
   "ok": true,
   "repo": "example-web",
   "repo_path": "/home/you/code/example-web",
@@ -305,14 +314,14 @@ One thing a gate cannot know in advance: while a Builder or Tester verdict is wa
 
 ## What a gate card reads from a report
 
-What `relay card` lifts out of a report as written (`orchestrator/board_view.py` and `orchestrator/report_reader.py`; the Reviewer, Tester and Security prompts ask for it): the line `Summary for the owner: ...` under the title, a `## Rated findings` section holding a table of `# | Severity | Finding | Place` rows (severity `high`, `medium` or `low`) or the line `None.`, and, for Security, `Capped verdict: yes` or `no`. A report without the section is "not rated"; a row that breaks the format is listed under "Not rated" as written. A report quotes other text, so each is read strictly, and the whole file (quotes and code blocks included) is then looked over loosely for anything else that could be the same thing. The summary and capped lines are read between a `# Title` that is the report's first line and the next heading or code fence, and only when their opening words appear once in the whole file; otherwise the headline is Relay's own sentence, which says the summary line could not be read. The section is read from a `## Rated findings` line of its own starting in the first column, outside a code block; should there be more than one, the rows of all are read. Rows that are read are always listed. The card says there are no findings ("No findings at this gate. The report is below.", the capped sentence "Security found nothing to fix") only when all of these hold: the one section holds the line `None.` and nothing else; exactly one line of the file begins with the words "rated findings"; no text in the file looks like a rated row; no code fence is left open; and the verdict in the ledger is the one the role gives when it found nothing (`approved`, `pass`, `secure`), or Security's `Capped verdict: yes` was read. Otherwise the card says what stopped it. When rows were read but the same look finds a second heading, an unread row or an open fence, the card adds "The board may not have read every finding in this report." under the list. A line ends at a newline and nowhere else.
+What `relay card` lifts out of a report as written (`orchestrator/board_view.py` and `orchestrator/report_reader.py`; the Reviewer, Tester and Security prompts ask for it): the line `Summary for the owner: ...` under the title, a `## Rated findings` section holding a table of `# | Severity | Origin | Finding | Place` rows (severity `high`, `medium` or `low`; origin `introduced`, `pre-existing` or `uncertain`; a row without the Origin column still reads, as untagged) or the line `None.`, and, for Security, `Capped verdict: yes` or `no`. A report without the section is "not rated"; a row that breaks the format is listed under "Not rated" as written. A report quotes other text, so each is read strictly, and the whole file (quotes and code blocks included) is then looked over loosely for anything else that could be the same thing. The summary and capped lines are read between a `# Title` that is the report's first line and the next heading or code fence, and only when their opening words appear once in the whole file; otherwise the headline is Relay's own sentence, which says the summary line could not be read. The section is read from a `## Rated findings` line of its own starting in the first column, outside a code block; should there be more than one, the rows of all are read. Rows that are read are always listed. The card says there are no findings ("No findings at this gate. The report is below.", the capped sentence "Security found nothing to fix") only when all of these hold: the one section holds the line `None.` and nothing else; exactly one line of the file begins with the words "rated findings"; no text in the file looks like a rated row; no code fence is left open; and the verdict in the ledger is the one the role gives when it found nothing (`approved`, `pass`, `secure`), or Security's `Capped verdict: yes` was read. Otherwise the card says what stopped it. When rows were read but the same look finds a second heading, an unread row or an open fence, the card adds "The board may not have read every finding in this report." under the list. A line ends at a newline and nowhere else.
 
 ## `relay.error`
 
 ```json
 {
   "schema": "relay.error",
-  "schema_version": 4,
+  "schema_version": 5,
   "ok": false,
   "error": { "code": "task_not_found", "message": "No run state for add-export-button." }
 }

@@ -16,8 +16,7 @@ import read_api
 import settings
 from tests.arbiter_fixtures import finish_arbiter, latest_step
 from tests.git_fixtures import cases_repo, commit_all, git, write_cases  # noqa: F401  (a fixture)
-from tests.test_evidence import UP_TO_BUILD, task_in_repo
-from tests.test_send_back import config, finish_step  # noqa: F401  (a fixture)
+from tests.walk_fixtures import UP_TO_BUILD, config, finish_step, task_in_repo  # noqa: F401  (config is a fixture)
 
 UNCHECKED_HIGH = "Security's latest report holds a high, and Security has not run since the fix"
 
@@ -132,7 +131,7 @@ def test_a_move_on_past_a_tester_warning_whose_run_changed_the_harness_stops_for
 
 def test_an_escalation_close_past_a_changed_harness_names_it_and_recommends_nothing(
         config, cases_repo, capsys):
-    """The branch changed the runner, and
+    """Security step 19 finding 1 (P1): the branch changed the runner, and
     the Arbiter escalates with a recommended close. Relay's gate names the
     harness in its own words and drops the recommendation; `relay next` and
     `gate-check` print how testing changed. Closing after that warning
@@ -163,7 +162,7 @@ def test_an_escalation_close_past_a_changed_harness_names_it_and_recommends_noth
 
 def test_an_escalation_to_security_past_a_changed_harness_names_it_before_accepting(
         config, cases_repo, capsys):
-    """The escalation's move-to security
+    """Security step 19 finding 1 (P2): the escalation's move-to security
     accepts the harness only because its gate named it first."""
     concerns_at_the_tester_after_the_runner_changed("s", config, cases_repo)
     rule("s", config, "escalate", reason="Tests pass.", question="Security next?",
@@ -182,10 +181,10 @@ def test_an_escalation_to_security_past_a_changed_harness_names_it_before_accept
 
 def test_an_override_at_an_escalation_that_never_named_the_harness_accepts_nothing(
         config, cases_repo, capsys):
-    """The escalation offers
+    """Security step 19 finding 1 (P2's other half): the escalation offers
     no choice that moves on, so its gate never names the harness. The
     owner's own override to Security, the phase a clean pass would reach,
-    records no acceptance of a harness the owner was never shown."""
+    records no acceptance of a harness he was never shown."""
     concerns_at_the_tester_after_the_runner_changed("n", config, cases_repo)
     rule("n", config, "escalate", reason="Unsure.", question="Another round?",
          choices=[{"says": "Another round.", "does": "send-back"},
@@ -199,7 +198,7 @@ def test_an_override_at_an_escalation_that_never_named_the_harness_accepts_nothi
 
 def test_an_override_straight_after_a_security_high_still_warns_at_a_later_escalation(
         config, cases_repo):
-    """The owner overrides to the Builder
+    """Security step 19 finding 2: the owner overrides to the Builder
     straight after Security's high, before any `relay next` read it. The
     override records the report's verdict, so the escalation after the fix
     still warns that Security has not run since, and recommends neither
@@ -248,7 +247,7 @@ def test_an_override_straight_after_a_security_high_still_stops_a_later_move_on(
 
 def test_an_override_before_relay_next_read_an_escalation_accepts_nothing(
         config, cases_repo, capsys):
-    """The escalation offers no choice
+    """Security step 23 finding 1 (probe F): the escalation offers no choice
     that moves on, and `relay next` has not read it. The report is then
     rewritten to offer move-to security, and the owner's own override to
     Security records no acceptance: only a ruling Relay recorded counts."""

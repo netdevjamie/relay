@@ -1,0 +1,12 @@
+# The project profile Relay reads. Field reference: docs/profile.md in the Relay repo.
+schema_version: 1
+platforms: [cli]
+
+commands:
+  test: python3 -m unittest -q
+
+# The only places Security may attack. slugify is a command line program with
+# no server, so this names the local machine: attack a local copy made for the run.
+security_test_targets:
+  - name: local
+    url: http://127.0.0.1:8000

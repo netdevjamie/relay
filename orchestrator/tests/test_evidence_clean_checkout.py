@@ -7,14 +7,15 @@ afterwards. With it off, the run notes the ignored files that were present.
 
 import shlex
 import sys
-import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import evidence
 import scratch_checkout
-from tests.git_fixtures import commit_all, commit_of, git, repo, write_profile  # noqa: F401  (repo is a fixture)
+from tests.git_fixtures import (  # noqa: F401  (repo is a fixture)
+    commit_all, commit_of, git, own_temp_folder, repo, scratch_folders_in, write_profile,
+)
 
 # Passes only when the ignored marker file is there.
 NEEDS_MARKER = "test -f marker.ok"
@@ -22,10 +23,6 @@ NEEDS_MARKER = "test -f marker.ok"
 
 def worktree_state(repo: Path) -> tuple[str, str]:
     return (git(repo, "status", "--porcelain"), git(repo, "status", "--porcelain", "--ignored"))
-
-
-def scratch_folders() -> set[Path]:
-    return set(Path(tempfile.gettempdir()).glob(f"{scratch_checkout.FOLDER_PREFIX}*"))
 
 
 def with_marker(repo: Path, profile_extra: str) -> None:
@@ -40,13 +37,14 @@ def test_without_clean_mode_an_ignored_file_can_make_a_run_pass(repo, tmp_path):
     assert evidence.run_tests(repo, tmp_path / "log.txt").outcome == "passed"
 
 
-def test_clean_mode_runs_in_a_fresh_checkout_and_leaves_the_worktree_untouched(repo, tmp_path):
+def test_clean_mode_runs_in_a_fresh_checkout_and_leaves_the_worktree_untouched(repo, tmp_path,
+                                                                                monkeypatch):
     with_marker(repo, "test_clean_checkout: true\n")
-    before, folders_before = worktree_state(repo), scratch_folders()
+    before, temp_folder = worktree_state(repo), own_temp_folder(tmp_path, monkeypatch)
     run = evidence.run_tests(repo, tmp_path / "log.txt")
     assert (run.outcome, run.clean_checkout, run.ignored_present) == ("failed", True, None)
     assert worktree_state(repo) == before
-    assert scratch_folders() == folders_before
+    assert scratch_folders_in(temp_folder) == []
     assert "Ran in a clean checkout." in evidence.summary(run.to_record())
 
 

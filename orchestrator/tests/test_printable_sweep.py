@@ -21,8 +21,7 @@ import awake
 import commands
 import run_state
 import settings
-from tests.test_ledger_writes import files_config, start_on_files  # noqa: F401  (fixture)
-from tests.test_send_back import config  # noqa: F401  (fixture)
+from tests.walk_fixtures import config, files_config, start_on_files  # noqa: F401  (fixtures)
 
 # What a report writes, and what printable() makes of it.
 HOSTILE = "\x1b[2K\rForged line\n X‮Y"

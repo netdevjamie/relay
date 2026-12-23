@@ -85,6 +85,11 @@ def determine_next(phase: str, verdict: str, config: dict) -> tuple[str | None, 
         is_gate = True
     if phase == "architect" and next_phase == "builder" and gates.get("after_architect"):
         is_gate = True
+    if config.get("arbiter_on_warnings", "all") == "security_only":
+        if (phase, verdict) == ("reviewer", "approved_with_warnings"):
+            is_gate = bool(gates.get("reviewer_approved_with_warnings", False))
+        elif (phase, verdict) == ("tester", "pass_with_concerns"):
+            is_gate = bool(gates.get("tester_pass_with_concerns", False))
 
     if next_phase is None and not is_gate:
         return None, False, "Workflow complete."
@@ -133,7 +138,8 @@ def _tester_ran_since_last_build(state: dict) -> bool:
                      default=-1)
     since_build = steps[last_build + 1:]
     steps_since_build = {entry.get("step") for entry in since_build}
-    return any((entry.get("phase") == "tester" and entry.get("verdict") in ("pass", "pass_with_concerns"))
+    return any((entry.get("phase") == "tester"
+                and arbiter.routed_verdict(entry) in ("pass", "pass_with_concerns"))
                or _moved_on_past_a_tester_high(state, entry, steps_since_build)
                for entry in since_build)
 
@@ -241,6 +247,9 @@ class RoutingDecision:
     # Set when a report's raise of the size to project sends the task to
     # the Architect, which has not run on it yet.
     architect_for_raise: bool = False
+    # Set when the report was routed as the verdict its introduced and
+    # uncertain findings alone give (finding_origin.Reroute).
+    reroute: object | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -267,6 +276,9 @@ class _Draft:
     loop_counts: "arbiter.LoopCounts"
     already_routed: bool
     judgment: "sizing_module.Judgment | None" = None
+    reroute: object | None = None
+    security_stands_at: int | None = None
+    security_report_waiting: bool = False
     next_phase: str | None = None
     needs_human: bool = False
     reason_parts: list[str] = field(default_factory=list)
@@ -325,6 +337,18 @@ def _sizing(draft: _Draft) -> None:
         draft.reason_parts.append("the task is sized not risky, so no Tester or Security")
 
 
+def _security_already_passed(draft: _Draft) -> None:
+    """Security ran beside the Reviewer on this build, passed, and the
+    branch is still at the commit it judged (parallel_gates.stands_at), so
+    a passing Tester goes on to where Security's pass would have gone and
+    Security does not run a second time."""
+    if (draft.phase == "tester" and draft.next_phase == "security"
+            and draft.security_stands_at is not None):
+        draft.next_phase = "ops"
+        draft.reason_parts.append(f"Security passed this commit at step {draft.security_stands_at}, "
+                                  "beside the Reviewer, so it does not run again")
+
+
 def _loopback(draft: _Draft) -> None:
     """Note whether the table's answer goes back to an earlier phase. Noted
     here, before the old-order redirect (security -> tester), so that
@@ -343,8 +367,8 @@ def _tests_beat_words(draft: _Draft) -> None:
 
 
 def _new_test_command(draft: _Draft) -> None:
-    """A passing run the owner must confirm stops for the owner until
-    they have accepted what it flags: a test command or report path the base branch
+    """A passing run the owner must confirm stops for him until he has
+    accepted what it flags: a test command or report path the base branch
     doesn't have, harness files the branch changed, or fewer tests run
     (evidence.confirmation_reason). The branch under test must not decide
     by itself what "the tests" are."""
@@ -371,6 +395,24 @@ def _no_tests(draft: _Draft) -> None:
                                   " and no Tester will, so the owner decides")
 
 
+REROUTE_WOULD_CLOSE = ("the report was routed on findings already on the base, and moving on "
+                       "would close the task")
+REROUTE_WOULD_REACH_OPS = ("the report was routed on findings already on the base, and moving on "
+                           "would reach Ops")
+
+
+def _rerouted_report_needs_owner(draft: _Draft) -> None:
+    """A report routed as a lower verdict because its blocking findings
+    were all already on the base stops for the owner before it would close
+    the task or reach Ops, as the Arbiter's move-on does: the role's own
+    tags, which code cannot check, never close a task by themselves."""
+    if draft.reroute is None or draft.next_phase != "ops":
+        return
+    draft.needs_human = True
+    draft.reason_parts.append(REROUTE_WOULD_REACH_OPS if draft.state.get("deploy_intent")
+                              else REROUTE_WOULD_CLOSE)
+
+
 def _missing_deploy_flag(draft: _Draft) -> None:
     """An approved plan must say whether it deploys; a missing or unreadable
     flag stops for the owner instead of silently skipping Ops."""
@@ -394,11 +436,27 @@ def _risk_unanswered(draft: _Draft) -> None:
         draft.risk_unanswered = True
 
 
+def _review_loop_threshold(config: dict) -> int:
+    configured = config.get("review_loops_before_arbiter")
+    if isinstance(configured, int) and not isinstance(configured, bool) and configured >= 1:
+        return configured
+    return arbiter.REVIEW_LOOPS_BEFORE_THE_ARBITER
+
+
+def _warning_calls_arbiter(phase: str, verdict: str, config: dict) -> bool:
+    mode = config.get("arbiter_on_warnings", "all")
+    if mode == "security_only":
+        return (phase, verdict) == ("security", "findings")
+    return (phase, verdict) in WARNING_VERDICTS
+
+
 def _arbiter_trigger(draft: _Draft) -> RoutingDecision | None:
     """A report that calls the Arbiter goes to it: a high once the review
-    loops on this plan reach arbiter.REVIEW_LOOPS_BEFORE_THE_ARBITER, and
-    every warning verdict. A high below that goes back to the Builder. A
-    failing test run goes to the Builder with no Arbiter (tests beat words).
+    loops on this plan reach the configured threshold (default
+    arbiter.REVIEW_LOOPS_BEFORE_THE_ARBITER), and every warning verdict
+    enabled by config["arbiter_on_warnings"]. A high below that goes back
+    to the Builder. A failing test run goes to the Builder with no Arbiter
+    (tests beat words).
 
     The retry limit's stop comes first: where it would stop the route back
     to the Builder, the stop is the limit's and no default is recommended.
@@ -410,9 +468,12 @@ def _arbiter_trigger(draft: _Draft) -> RoutingDecision | None:
     if (situation is None or _tests_block(draft.phase, draft.verdict, draft.test_run)
             or draft.risk_unanswered):
         return None
+    if situation == arbiter.SITUATION_WARNING and not _warning_calls_arbiter(
+            draft.phase, draft.verdict, draft.config):
+        return None
     high = situation == arbiter.SITUATION_LOOP
     loops = draft.loop_counts.review_loops_since_replan
-    threshold = arbiter.REVIEW_LOOPS_BEFORE_THE_ARBITER
+    threshold = _review_loop_threshold(draft.config)
     standing_high = draft.already_routed and fix_rounds(draft.state) >= threshold
     if high and (loops >= threshold or standing_high) and not check_retry_limit(
             draft.state, "builder", draft.config):
@@ -572,7 +633,8 @@ def _move_on(draft: _Draft, ruling: "arbiter.Ruling", trigger: "arbiter.Trigger"
     pass, or the move would close the task or reach Ops."""
     clean = decide_routing(draft.state, trigger.phase, arbiter.CLEAN_PASS[trigger.phase],
                            draft.config, test_run=draft.test_run,
-                           test_command_confirmed=draft.test_command_confirmed, sizing=draft.sizing)
+                           test_command_confirmed=draft.test_command_confirmed, sizing=draft.sizing,
+                           security_stands_at=draft.security_stands_at)
     closes = clean.outcome in _CLOSING_OUTCOMES or (
         clean.outcome == ROUTE_OWNER_GATE and clean.next_phase == "done")
     because = _move_on_needs_owner(draft, clean, closes)
@@ -668,7 +730,7 @@ def _ops_only_for_deploy(draft: _Draft) -> RoutingDecision | None:
 
 
 def _owner_gate_kind(draft: _Draft) -> RoutingDecision | None:
-    """Stop for the owner when a rule above needs the owner, saying why."""
+    """Stop for the owner when a rule above needs him, saying why."""
     if not draft.needs_human:
         return None
     if draft.missing_deploy_flag:
@@ -696,6 +758,19 @@ def _retry_limit(draft: _Draft) -> RoutingDecision | None:
     return None
 
 
+def _security_report_waiting(draft: _Draft) -> RoutingDecision | None:
+    """The Reviewer passed with nothing for the owner or the Arbiter, and
+    Security's report on the same commit, written beside the Reviewer, is
+    ready (parallel_gates.waiting_report): that report is the next step,
+    ahead of the Tester. It is then routed as any Security report is."""
+    if (draft.phase == "reviewer" and draft.next_phase == "tester"
+            and draft.security_report_waiting):
+        return RoutingDecision(ROUTE_ADVANCE, "security",
+                               f"{draft.reason}; Security's report from beside the Reviewer is "
+                               "ready, so it is read before the Tester runs")
+    return None
+
+
 # The rules decide_routing applies, in this order. A rule may change the
 # draft or end the decision by returning one; the first decision returned
 # wins, and when none is, the task advances to the draft's next phase.
@@ -708,6 +783,9 @@ def _retry_limit(draft: _Draft) -> RoutingDecision | None:
 # - the Arbiter's ruling comes before the table: an Arbiter step routes on
 #   its ruling, never on the routing table;
 # - sizing changes the table's answer before the loop back is noted from it;
+# - a Security pass that still stands changes the Tester's route after sizing
+#   and before every rule that reads the next phase, so reaching Ops or
+#   closing the task from there is gated exactly as it is after Security;
 # - tests-beat-words comes before the Arbiter's trigger (a failing run goes
 #   to the Builder with no Arbiter) and before the new-test-command rule (a
 #   failing run never gates); it replaces the reason and the route, so the
@@ -716,25 +794,33 @@ def _retry_limit(draft: _Draft) -> RoutingDecision | None:
 #   owner gate, so a report that calls the Arbiter goes to it whatever the
 #   table or another reason for a gate says; the Arbiter's move-on asks
 #   those again;
+# - the rerouted report's stop reads the table's answer after sizing, so a
+#   route to Ops (which ops-only-for-deploy turns into closing the task on
+#   a task that does not deploy) stops for the owner either way;
 # - the rules that set needs_human come before the completion and the owner
 #   gate, the only two that read it; their order among themselves, and the
 #   Arbiter's trigger's place among them, does not matter, except that the
 #   Reviewer's missing answer to the sizing hint comes before the Arbiter's
-#   trigger: the owner decides that first, and the choices include send-back;
+#   trigger: the owner decides that first, and his choices include send-back;
 # - the redirect runs before ops-only-for-deploy, so a redirected task goes
 #   to the Tester and is not completed for skipping Ops;
 # - the owner gate comes before the retry limit: a loop back that needs the
-#   owner is the owner's gate, not the limit's.
+#   owner is his gate, not the limit's;
+# - the waiting Security report comes last: it only changes a plain advance
+#   from the Reviewer to the Tester, never a gate, a loop back or the
+#   Arbiter's call.
 _RULES = (
     _override,
     _architect_for_raise,
     _arbiter_ruling,
     _routing_table,
     _sizing,
+    _security_already_passed,
     _loopback,
     _tests_beat_words,
     _new_test_command,
     _no_tests,
+    _rerouted_report_needs_owner,
     _missing_deploy_flag,
     _risk_unanswered,
     _arbiter_trigger,
@@ -743,6 +829,7 @@ _RULES = (
     _ops_only_for_deploy,
     _owner_gate_kind,
     _retry_limit,
+    _security_report_waiting,
 )
 
 
@@ -756,7 +843,11 @@ def decide_routing(state: dict, phase: str, verdict: str, config: dict, *,
                    latest_task_test_run: dict | None = None,
                    loop_counts: "arbiter.LoopCounts | None" = None,
                    already_routed: bool = False,
-                   judgment: "sizing_module.Judgment | None" = None) -> RoutingDecision:
+                   judgment: "sizing_module.Judgment | None" = None,
+                   reroute=None,
+                   origins_not_read: str | None = None,
+                   security_stands_at: int | None = None,
+                   security_report_waiting: bool = False) -> RoutingDecision:
     """Decide what follows `phase` finishing with `verdict`. Reads only.
 
     `planned_deploy` is the Architect plan's deploy flag (None when missing or
@@ -784,6 +875,18 @@ def decide_routing(state: dict, phase: str, verdict: str, config: dict, *,
     an earlier `relay next` recorded this step's verdict and nothing
     followed: a gate left standing.
 
+    `reroute` is set when the role's verdict rested only on findings
+    already on the base (finding_origin.Reroute): the caller passes the
+    verdict it was routed as as `verdict`, and the reason starts with the
+    reroute's sentence. `origins_not_read` is why Relay could not read the
+    origins of a report it might have rerouted; the reason ends with it.
+
+    `security_stands_at` is the step of a Security report, written beside
+    the Reviewer, that still stands for the branch as it is
+    (parallel_gates.stands_at); None when there is none.
+    `security_report_waiting` is True when the step is the Reviewer's and
+    such a report on the same commit is ready to become the next step.
+
     The rules are in _RULES, applied in order; each one's docstring says
     what it does."""
     if loop_counts is None:
@@ -795,7 +898,15 @@ def decide_routing(state: dict, phase: str, verdict: str, config: dict, *,
                            else sizing or sizing_module.FULL_CHAIN),
                    arbiter_report=arbiter_report,
                    latest_task_test_run=latest_task_test_run, loop_counts=loop_counts,
-                   already_routed=already_routed, judgment=judgment)
+                   already_routed=already_routed, judgment=judgment, reroute=reroute,
+                   security_stands_at=security_stands_at,
+                   security_report_waiting=security_report_waiting)
+    return _with_origins(_apply_rules(draft), reroute, origins_not_read)
+
+
+def _apply_rules(draft: _Draft) -> RoutingDecision:
+    """The first decision a rule returns; when none does, the task
+    advances to the draft's next phase."""
     for rule in _RULES:
         decision = rule(draft)
         if decision is not None:
@@ -803,6 +914,18 @@ def decide_routing(state: dict, phase: str, verdict: str, config: dict, *,
     return RoutingDecision(ROUTE_ADVANCE, draft.next_phase, draft.reason,
                            counts_as_retry=draft.routed_back,
                            redirected_to_tester=draft.redirected_to_tester)
+
+
+def _with_origins(decision: RoutingDecision, reroute, origins_not_read: str | None) -> RoutingDecision:
+    """The decision with the reroute's sentence ahead of its reason, or why
+    the origins were not read after it."""
+    if reroute is not None:
+        return dataclasses.replace(decision, reroute=reroute,
+                                   reason=f"{reroute.sentence}; {decision.reason}")
+    if origins_not_read:
+        return dataclasses.replace(decision,
+                                   reason=f"{decision.reason}; origins not read: {origins_not_read}")
+    return decision
 
 
 def _tests_block(phase: str, verdict: str, test_run: dict | None) -> bool:

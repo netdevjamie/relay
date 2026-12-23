@@ -6,7 +6,7 @@ dispatch the report file the prompt told the agent to write.
 
 test_ledger_golden.py compares a fresh walk with the record in
 fixtures/ledger_golden/walk.json, which was written by this script on the
-code from before the ledger's explicit write calls:
+code from before relay-ledger-cleanup:
 
     cd orchestrator && python3 tests/ledger_golden_walk.py --record
 

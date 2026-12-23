@@ -1,9 +1,9 @@
 """Shared steps for tests that reach the Arbiter: playing the Arbiter by
 writing its report, standing a task at a gate the way a `relay next` from
-before the Arbiter left it, and recording passing test runs.
+before the Arbiter left it, and recording test runs in place of Relay's own.
 
 Every helper works on a ledger in a temp folder (the `config` fixture of
-test_send_back.py). Nothing here imports a module the Arbiter added, so a
+walk_fixtures.py). Nothing here imports a module the Arbiter added, so a
 test that uses it fails on its assertions, not on an import, when it runs
 against the code from before the Arbiter.
 """
@@ -61,19 +61,31 @@ def stand_at_the_gate(task_id: str, config: dict) -> None:
     run_state.save_run_state(task_id, state, config)
 
 
+def runs_recorded_as(monkeypatch, every_run: dict | None = None,
+                     at_the_tester: dict | None = None) -> None:
+    """Every "ready" step gets a test run recorded in the ledger in place
+    of Relay's own: a passing one, with the fields of `every_run` laid over
+    it at every step and those of `at_the_tester` at the Tester's step.
+    Like Relay's own, it records nothing on the files backend, which keeps
+    no events."""
+    def record(task_id, state, phase, verdict, step, config):
+        if (phase, verdict) not in routing.VERDICTS_RELAY_TESTS or not settings._sqlite_enabled(config):
+            return None
+        run = {"outcome": "passed", "command": "make test", "exit_code": 0,
+               "commit": f"c{step:03d}", "duration_seconds": 1}
+        run.update(every_run or {})
+        if phase == "tester":
+            run.update(at_the_tester or {})
+        db.record_test_run(settings.get_db_connection(), task_id, phase=phase, step=step, run=run)
+        return commands.latest_test_run(task_id, config, step)
+    monkeypatch.setattr(commands, "ensure_test_run", record)
+
+
 def passing_runs(monkeypatch) -> None:
     """Every "ready" step gets a passing test run recorded in the ledger, as
     a task with a test command does. (The walks have no working folder, so
-    Relay would otherwise record "not run".) Like Relay's own, it records
-    nothing on the files backend, which keeps no events."""
-    def record_a_pass(task_id, state, phase, verdict, step, config):
-        if (phase, verdict) not in routing.VERDICTS_RELAY_TESTS or not settings._sqlite_enabled(config):
-            return None
-        db.record_test_run(settings.get_db_connection(), task_id, phase=phase, step=step,
-                           run={"outcome": "passed", "command": "make test", "exit_code": 0,
-                                "commit": f"c{step:03d}", "duration_seconds": 1})
-        return commands.latest_test_run(task_id, config, step)
-    monkeypatch.setattr(commands, "ensure_test_run", record_a_pass)
+    Relay would otherwise record "not run".)"""
+    runs_recorded_as(monkeypatch)
 
 
 def events_of(task_id: str, event_type: str) -> list[dict]:

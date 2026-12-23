@@ -14,15 +14,18 @@ import argparse
 import sys
 from pathlib import Path
 
+import audit
 import db
 import proto
+import running
 import settings
 from doctor import run_doctor
 from read_api import TaskNotFound
 from commands import (
     JSON_COMMANDS, cmd_abort, cmd_card, cmd_decide, cmd_gate_check, cmd_list,
     cmd_next, cmd_note, cmd_override, cmd_profile, cmd_recover, cmd_register, cmd_resize,
-    cmd_send_back, cmd_show, cmd_start, cmd_status, cmd_validate, cmd_waiting, run_json_command,
+    cmd_rollback, cmd_send_back, cmd_show, cmd_start, cmd_status, cmd_validate, cmd_versions,
+    cmd_waiting, run_json_command,
 )
 from settings import PIPELINE_ORDER
 
@@ -68,8 +71,10 @@ def exit_on_failure(exit_code: int) -> None:
 
 
 def main():
+    if sys.argv[1:2] and sys.argv[1] in audit.COMMANDS:
+        sys.exit(audit.run(sys.argv[1:]))
     parser = argparse.ArgumentParser(
-        description="Relay: a multi-agent workflow orchestrator",
+        description="Relay: centralized multi-agent workflow orchestrator",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Commands:
@@ -99,13 +104,24 @@ Commands:
   proto list                         Every prototype and where it went
   promote <name> --size feature|project --risky yes|no [--deploy] [--as <task-id>]
                                       Turn a shown prototype into a real task; its code is never merged
-  doctor                             Check the install can run a task, and say how to fix what is wrong
+  doctor                             Diagnose install, registry, and task health (scaffold)
+  audit [--repo NAME] [--exceptions]  Search changes and sign-offs
+  verify-chain                       Check the ledger event hashes
+  receipt <task-id>                  Export a JSON and Markdown receipt
+  approve <task-id>                  Sign off on the current commit
+  finalize <task-id>                 Record the merged PR and commit
+  deploy <task-id>                   Record the deployed commit
+  versions                           The live version, the versions kept, what uses each,
+                                      and whether a ledger upgrade waits
+  rollback [<version>]               Make the version before the live one (or the one named)
+                                      live again; nothing is copied
   recover  [--init | --from-projections [--decisions FILE] [--apply] | --regenerate-projections [task-id]]
                                       Sqlite-backend recovery/reconciliation (see below)
         """,
     )
-    parser.add_argument("command", choices=["start", "next", "status", "list", "gate-check", "profile", "validate", "send-back", "override", "note", "abort", "waiting", "card", "show", "decide", "resize", "register", "doctor", "recover", "proto", "promote"])
-    parser.add_argument("task_id", nargs="?", help="Task ID, repo path (register), or repo alias or path (profile)")
+    parser.add_argument("command", choices=["start", "next", "status", "list", "gate-check", "profile", "validate", "send-back", "override", "note", "abort", "waiting", "card", "show", "decide", "resize", "register", "doctor", "recover", "proto", "promote", "versions", "rollback"])
+    parser.add_argument("task_id", nargs="?", help="Task ID, repo path (register), repo alias or path "
+                                                   "(profile), or version (rollback)")
     parser.add_argument("phase", nargs="?", help="Phase for override; report name for show; choice for decide")
     parser.add_argument("--step", type=int, help="decide: the step the card was for")
     parser.add_argument("--gate", dest="gate_kind", help="decide: the kind of gate the card was for")
@@ -161,13 +177,19 @@ Commands:
         parser.error("'show' requires a task id and a report name, such as brief or 03-builder")
     if args.as_json and args.command not in JSON_COMMANDS + ("profile",):
         parser.error(f"--json is only available for: {', '.join(JSON_COMMANDS)}, profile")
+    # Before the config is read, so a config that no longer loads cannot
+    # stop a rollback.
+    if args.command == "versions":
+        sys.exit(cmd_versions())
+    if args.command == "rollback":
+        sys.exit(cmd_rollback(args.task_id))
     config = settings.load_config()
 
     if config.get("auto_invoke"):
         args.auto = True
 
     if args.command == "doctor":
-        sys.exit(run_doctor(settings.RELAY_HOME, Path.home() / ".claude" / "agents"))
+        sys.exit(run_doctor())
 
     if args.command == "profile":
         # Reads one file in the repo; needs neither the ledger nor a task.
@@ -265,4 +287,7 @@ Commands:
 
 
 if __name__ == "__main__":
-    main()
+    # Only the command line records the process (running.py), so an install
+    # or a ledger upgrade knows it runs; tests that call main() record nothing.
+    with running.this_process_recorded(settings.RELAY_HOME, settings.VERSION_ID, sys.argv[1:2]):
+        main()

@@ -256,7 +256,7 @@ class TestLoadProfile:
 
 
 class TestAProfileRelayDoesNotRead:
-    """Hostile YAML in the reader of the
+    """Security's findings 1 and 2 (24-security.md) in the reader of the
     worktree's profile, which `relay profile` and Relay's test run use:
     YAML's whole loader expanded what a small file asked it to, and raised
     errors of its own on a value it could not build."""
@@ -334,7 +334,7 @@ class TestProfileCommand:
         payload = json.loads(captured.out)
         assert code == 0
         assert set(payload) == self.PAYLOAD_KEYS
-        assert (payload["schema"], payload["schema_version"], payload["ok"]) == ("relay.profile", 4, True)
+        assert (payload["schema"], payload["schema_version"], payload["ok"]) == ("relay.profile", 5, True)
         assert (payload["found"], payload["valid"]) == (True, True)
         assert payload["profile"] == FULL_PROFILE
         assert payload["profile_path"] == str(tmp_path / ".relay" / "profile.yaml")
@@ -390,7 +390,7 @@ class TestProfileCommand:
     ], ids=["YAML's error quotes them", "an unknown key's name holds them"])
     def test_plain_text_prints_each_problem_on_one_line_without_format_characters_and_capped(
             self, tmp_path, monkeypatch, capsys, written):
-        """In the worktree's profile: a right-to-left
+        """35-reviewer.md, finding 2, in the worktree's profile: a right-to-left
         override the profile holds could reorder a printed line."""
         write_profile(tmp_path, written)
         code, captured = self.run_main(monkeypatch, capsys, "profile", str(tmp_path))
@@ -423,6 +423,39 @@ class TestProfileCommand:
         assert not (tmp_path / "missing.db").exists()
 
 
+# Each setting with the one line said of a value of the wrong type, and the
+# values tried, by name.
+WRONG_TYPES = {
+    "test_files": (
+        "test_files must be a list of text patterns, one or more, such as tests/*.py.",
+        {"text, not a list": "tests/*", "an empty list": [], "an empty pattern": [""],
+         "a number in the list": ["tests/*", 3], "a null in the list": [None],
+         "a mapping": {"tests": "*"}, "a boolean": True, "a null": None}),
+    "known_flaws_doc": (
+        "known_flaws_doc must be text: the path of the document that lists known flaws.",
+        {"a list": ["docs/known-limits.md"], "empty text": "", "blank text": "   ",
+         "a number": 7, "a null": None, "a boolean": True}),
+    "test_harness": (
+        "test_harness must be a list of text names or patterns, one or more, such as scripts/run-tests.sh.",
+        {"text, not a list": "scripts/run-tests.sh", "an empty list": [], "an empty entry": [""],
+         "a blank entry": ["   "], "a number in the list": ["a.sh", 3], "a null in the list": [None],
+         "a mapping": {"a": "b"}, "a boolean": True, "a null": None}),
+    "test_clean_checkout": (
+        "test_clean_checkout must be true or false.",
+        {"the text true": "true", "the text yes": "yes", "the number 1": 1, "the number 0": 0,
+         "a null": None, "a list": [True], "a mapping": {"on": True}}),
+}
+
+
+@pytest.mark.parametrize("setting, value, said", [
+    pytest.param(setting, value, said, id=f"{setting}: {name}")
+    for setting, (said, values) in WRONG_TYPES.items()
+    for name, value in values.items()
+])
+def test_a_setting_of_the_wrong_type_is_refused(setting, value, said):
+    assert errors_for(profile_with(**{setting: value})) == [said]
+
+
 class TestReportCheckSettings:
     """`test_files` and `known_flaws_doc`: what Relay compares a report with."""
 
@@ -431,23 +464,10 @@ class TestReportCheckSettings:
                                known_flaws_doc="docs/known-limits.md")
         assert check_profile(profile) == ([], [])
 
-    @pytest.mark.parametrize("patterns", [
-        "tests/*", [], [""], ["tests/*", 3], [None], {"tests": "*"}, True, None,
-    ], ids=["text, not a list", "an empty list", "an empty pattern", "a number in the list",
-            "a null in the list", "a mapping", "a boolean", "a null"])
-    def test_test_files_of_the_wrong_type_are_refused(self, patterns):
-        assert errors_for(profile_with(test_files=patterns)) == [
-            "test_files must be a list of text patterns, one or more, such as tests/*.py."]
-
     @pytest.mark.parametrize("pattern", ["/tests/*", "../other-repo/tests/*", "tests/../../*"])
     def test_a_test_files_pattern_outside_the_repo_is_refused(self, pattern):
         assert errors_for(profile_with(test_files=["tests/*", pattern])) == [
             "test_files patterns must match paths inside the repo (no leading '/' and no '..')."]
-
-    @pytest.mark.parametrize("document", [["docs/known-limits.md"], "", "   ", 7, None, True])
-    def test_a_known_flaws_doc_of_the_wrong_type_is_refused(self, document):
-        assert errors_for(profile_with(known_flaws_doc=document)) == [
-            "known_flaws_doc must be text: the path of the document that lists known flaws."]
 
     @pytest.mark.parametrize("document", ["/etc/passwd", "../known-limits.md", "docs/../../x.md"])
     def test_a_known_flaws_doc_outside_the_repo_is_refused(self, document):
@@ -463,14 +483,6 @@ class TestTestRunSettings:
                                test_clean_checkout=True)
         assert check_profile(profile) == ([], [])
 
-    @pytest.mark.parametrize("entries", [
-        "scripts/run-tests.sh", [], [""], ["   "], ["a.sh", 3], [None], {"a": "b"}, True, None,
-    ], ids=["text, not a list", "an empty list", "an empty entry", "a blank entry",
-            "a number in the list", "a null in the list", "a mapping", "a boolean", "a null"])
-    def test_test_harness_of_the_wrong_type_is_refused(self, entries):
-        assert errors_for(profile_with(test_harness=entries)) == [
-            "test_harness must be a list of text names or patterns, one or more, such as scripts/run-tests.sh."]
-
     @pytest.mark.parametrize("entry", ["/etc/passwd", "../other/run.sh", "a/../../b.sh"])
     def test_test_harness_must_be_paths_inside_the_repo(self, entry):
         assert errors_for(profile_with(test_harness=["ok.sh", entry])) == [
@@ -481,11 +493,6 @@ class TestTestRunSettings:
         assert errors_for(profile_with(test_harness=too_many)) == [
             f"test_harness may list at most {project_profile.MAX_TEST_HARNESS_ENTRIES} entries."]
         assert errors_for(profile_with(test_harness=too_many[:-1])) == []
-
-    @pytest.mark.parametrize("value", ["true", "yes", 1, 0, None, [True], {"on": True}])
-    def test_test_clean_checkout_must_be_true_or_false(self, value):
-        assert errors_for(profile_with(test_clean_checkout=value)) == [
-            "test_clean_checkout must be true or false."]
 
     def test_test_clean_checkout_false_is_accepted(self):
         assert errors_for(profile_with(test_clean_checkout=False)) == []

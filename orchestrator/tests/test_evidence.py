@@ -30,12 +30,14 @@ from tests.hostile_yaml import (  # noqa: F401  (nothing_composed is a fixture)
     BAD_VALUE_NAMES, BAD_VALUES, SECURITYS_MERGE_KEYS, nothing_composed,
 )
 from tests.git_fixtures import build_in, commit_all, commit_of, git, repo, write_profile  # noqa: F401  (repo is a fixture)
-from tests.test_send_back import UP_TO_REVIEW, config, events_of_type, finish_step, task_at  # noqa: F401  (config is a fixture)
+from tests.walk_fixtures import (  # noqa: F401  (config is a fixture)
+    UP_TO_BUILD, UP_TO_REVIEW, config, current, events_of_type, finish_step, task_at, task_in_repo,
+)
 
 # The keys every recorded run has had, in the order they are stored.
 FIRST_RUN_KEYS = ["outcome", "reason", "commit", "command", "test_report", "command_differs_from_base",
                   "base_command", "base_profile_unread", "exit_code", "duration_seconds", "counts", "log"]
-# Keys added after them, each "not flagged" by default.
+# Keys added after them (relay-evidence-hardening), each "not flagged" by default.
 LATER_RUN_KEYS = ["tests_run", "counts_unchecked", "harness_changed", "harness_digest",
                   "previous_tests_run", "base_commit", "base_tests_run", "base_count_unknown",
                   "tests_drop", "clean_checkout", "ignored_present", "seen_to_fail", "base_log",
@@ -91,13 +93,6 @@ class TestRunTests:
         assert (run.outcome, run.exit_code) == ("failed", 3)
         assert "boom" in evidence.log_tail(tmp_path / "log.txt")
         assert "FAILED (exit code 3)" in evidence.summary(run.to_record())
-
-    def test_a_run_past_the_time_limit_is_stopped(self, repo, tmp_path):
-        write_profile(repo, "sleep 30")
-        commit_all(repo)
-        run = evidence.run_tests(repo, tmp_path / "log.txt", timeout_seconds=1)
-        assert (run.outcome, run.exit_code) == ("timed_out", None)
-        assert run.duration_seconds < 10
 
     def test_uncommitted_work_is_not_tested(self, repo, tmp_path):
         marker = tmp_path / "ran"
@@ -217,7 +212,7 @@ class TestRunTests:
     ], strict=True)), ids=["Security's merge keys", *BAD_VALUE_NAMES])
     def test_a_base_profile_relay_does_not_read_gives_no_base_command_and_never_raises(
             self, repo, tmp_path, nothing_composed, hostile, reason):
-        """Hostile YAML in the reader of the
+        """Security's findings 1 and 2 (24-security.md) in the reader of the
         profile at the task's base. With no base command the branch's is
         flagged as not the base's, for the owner to confirm."""
         write_profile(repo, "echo all good", hostile)
@@ -232,7 +227,7 @@ class TestRunTests:
         assert (run.outcome, run.command_differs_from_base) == ("passed", True)
 
     def test_a_base_profile_that_is_not_utf8_gives_no_base_command_and_never_raises(self, repo):
-        """Git's answer was once decoded
+        """Found in fix round 11's own-round check: git's answer was decoded
         as UTF-8 with no room for other bytes, and the error ended the run."""
         (repo / ".relay" / "profile.yaml").write_bytes(
             b'schema_version: 1\ncommands:\n  test: "echo all good"\n# \xff\n')
@@ -272,6 +267,9 @@ class TestTheRunResult:
         write_profile(repo, "sleep 30")
         commit_all(repo)
         runs["timed_out"] = evidence.run_tests(repo, tmp_path / "log.txt", timeout_seconds=1)
+        # The run past its time limit was stopped: no exit code, and long before its 30 seconds.
+        assert runs["timed_out"].exit_code is None
+        assert runs["timed_out"].duration_seconds < 10
         (repo / "loose.py").write_text("x = 1\n")
         runs["uncommitted"] = evidence.run_tests(repo, tmp_path / "log.txt")
         assert {name: run.outcome for name, run in runs.items()} == {name: name for name in runs}
@@ -310,23 +308,6 @@ class TestProfileTestReport:
         assert load_profile(repo).warnings == []
 
 
-def task_in_repo(task_id: str, config: dict, repo: Path, verdicts) -> None:
-    """Like task_at, with the task's worktree pointed at `repo` from the start."""
-    task_at(task_id, config, [])
-    build_in(task_id, config, repo, branch=None)
-    for verdict, extra_frontmatter in verdicts:
-        finish_step(task_id, config, verdict, extra_frontmatter)
-        assert commands.cmd_next(task_id, auto=False, config=config) == 0
-
-
-UP_TO_BUILD = UP_TO_REVIEW[:-1]
-
-
-def current(task_id: str, config: dict) -> tuple[str, str]:
-    task = read_api.status_payload(task_id, config)["task"]
-    return task["status"], task["current_phase"]
-
-
 class TestRelayNextRunsTheTests:
     def test_passing_tests_let_the_builder_through_and_are_recorded(self, config, repo, capsys):
         task_in_repo("green", config, repo, UP_TO_REVIEW)
@@ -335,6 +316,9 @@ class TestRelayNextRunsTheTests:
         runs = read_api.status_payload("green", config)["test_runs"]
         assert [set(run) for run in runs] == [RUN_KEYS | {"phase", "step", "timestamp"}]
         assert (runs[0]["phase"], runs[0]["step"], runs[0]["outcome"]) == ("builder", 3, "passed")
+        stored = events_of_type("green", db.EVENT_TEST_RUN)
+        assert [(event["phase"], event["step"]) for event in stored] == [("builder", 3)]
+        assert set(stored[0]["payload"]) == RUN_KEYS
         assert runs[0]["commit"] == git(repo, "rev-parse", "HEAD")
         assert (settings.TASKS_DIR / "green" / "03-test-run.log").read_text() == "all good\n"
         assert "Relay's recorded test run: Tests passed at" in out
@@ -440,7 +424,7 @@ class TestAChangedTestCommandNeedsTheOwner:
         gate = read_api.gate_check_payload("swap", config)["gate"]
         assert (gate["state"], gate["kind"], gate["next_phase"]) == (
             "waiting_on_owner", "approval", "reviewer")
-        assert "changed the test command" in gate["reason"]
+        assert gate["reason"].endswith("; " + evidence.TEST_COMMAND_AWAITS_OWNER)
         assert gate["approve_command"] == f"{settings._CLI_CMD} override swap reviewer"
         assert "HUMAN GATE" in out
 
@@ -494,7 +478,7 @@ class TestAChangedTestCommandNeedsTheOwner:
     ], ids=["a date that does not exist", "Security's merge keys", "over the size limit", "not UTF-8"])
     def test_a_base_profile_relay_refused_is_said_with_its_reason_beside_the_base_command(
             self, config, repo, capsys, base_profile, reason):
-        """docs/profile.md says a refused base
+        """33-reviewer.md, finding 1: docs/profile.md says a refused base
         profile is reported as one Relay could not read."""
         (repo / ".relay" / "profile.yaml").write_bytes(base_profile)
         commit_all(repo, "a base profile Relay refuses")
@@ -515,7 +499,7 @@ class TestAChangedTestCommandNeedsTheOwner:
 
     def test_a_base_profile_reason_is_printed_without_invisible_format_characters(
             self, config, repo, capsys):
-        """YAML's error quotes the profile's line,
+        """35-reviewer.md, finding 2: YAML's error quotes the profile's line,
         and a right-to-left override in it could reorder the printed line."""
         (repo / ".relay" / "profile.yaml").write_text(
             "schema_version: 1\ncommands: [‮evil​﻿\n  test\n", encoding="utf-8")
@@ -620,11 +604,3 @@ class TestDecideRoutingWithATestRun:
         decision = self.decide("reviewer", "changes_requested", "failed")
         assert (decision.next_phase, decision.reason) == (
             "builder", "reviewer verdict: changes_requested")
-
-
-def test_the_ledger_event_is_a_test_run(config, repo):
-    task_in_repo("event", config, repo, UP_TO_REVIEW)
-    events = [event for event in db.get_events(settings.get_db_connection(), "event")
-              if event["event_type"] == db.EVENT_TEST_RUN]
-    assert [(event["phase"], event["step"]) for event in events] == [("builder", 3)]
-    assert set(events[0]["payload"]) == RUN_KEYS

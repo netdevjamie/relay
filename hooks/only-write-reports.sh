@@ -17,7 +17,8 @@ command -v python3 >/dev/null 2>&1 || { echo "Relay: python3 is missing, so this
 exec python3 -I -c '
 import json, os, sys
 tasks = os.path.realpath(os.path.join(sys.argv[1], "tasks"))
-allowed = [tasks] + [os.path.realpath(d) for d in (os.environ.get("TMPDIR"), "/tmp") if d]
+scratch = os.path.realpath(os.environ.get("TMPDIR") or "/tmp")
+allowed = (tasks, scratch)
 try:
     call = json.load(sys.stdin)
     path = call["tool_input"]["file_path"]

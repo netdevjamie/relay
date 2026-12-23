@@ -3,7 +3,7 @@ it, records the stop, blocks the task and stops for the owner. Nothing
 moves past the step, even when the stopped role left a report with a
 verdict. The stop reads as a `time_limit` gate in `relay waiting`,
 `relay card`, `relay status` and the JSON read API, and the owner answers
-it with `relay decide`.
+it with `relay decide` (the owner's answers, 2026-11-20).
 
 `agents.run_role` is replaced: it plays a role that writes a passing
 report and is then stopped by the limit. No real `claude` runs.
@@ -27,7 +27,7 @@ import read_api
 import settings
 from tests.arbiter_fixtures import stand_at_the_gate
 from tests.cli_edge import run_relay
-from tests.test_send_back import (  # noqa: F401  (config is a fixture)
+from tests.walk_fixtures import (  # noqa: F401  (config is a fixture)
     UP_TO_REVIEW, config, events_of_type, finish_step, task_at,
 )
 
@@ -82,7 +82,8 @@ def test_the_stop_is_recorded_and_relay_next_exits_1(config, monkeypatch, capsys
 
     stops = events_of_type(T, db.EVENT_TIME_LIMIT_STOP)
     assert [(stop["phase"], stop["step"], stop["payload"]) for stop in stops] == [
-        ("reviewer", 4, {"limit_seconds": LIMIT, "ran_seconds": RAN})]
+        ("reviewer", 4, {"limit_seconds": LIMIT, "ran_seconds": RAN,
+                         "limit_source": "agent_timeout_seconds"})]
     assert read_api.status_payload(T, config)["task"]["status"] == "blocked"
     assert settings.TASKS_DIR / T in released
     stop_line = STOP_LINE.format(role="Reviewer")
@@ -92,32 +93,39 @@ def test_the_stop_is_recorded_and_relay_next_exits_1(config, monkeypatch, capsys
     assert out.index(stop_line) < out.index(again) < out.index(abort)
 
 
-def test_override_also_exits_1_on_a_stop(config, monkeypatch, released):
+def before_an_override(config: dict) -> None:
     task_at(T, config, UP_TO_REVIEW[:2])
-    stopped_by_the_limit(monkeypatch, config)
-    assert commands.cmd_override(T, "reviewer", config, auto=True) == 1
-    assert [stop["phase"] for stop in events_of_type(T, db.EVENT_TIME_LIMIT_STOP)] == ["reviewer"]
-    assert read_api.status_payload(T, config)["task"]["status"] == "blocked"
 
 
-def test_send_back_also_exits_1_on_a_stop(config, monkeypatch, released):
+def before_a_send_back(config: dict) -> None:
     task_at(T, config, UP_TO_REVIEW)
     finish_step(T, config, "approved_with_warnings")
     stand_at_the_gate(T, config)  # a warnings gate left standing, where send-back is offered
-    stopped_by_the_limit(monkeypatch, config)
-    assert commands.cmd_send_back(T, config, auto=True, note="fix it") == 1
-    assert [(stop["phase"], stop["step"]) for stop in events_of_type(T, db.EVENT_TIME_LIMIT_STOP)] == [
-        ("builder", 5)]
-    assert read_api.status_payload(T, config)["task"]["status"] == "blocked"
 
 
-def test_start_also_exits_1_on_a_stop(config, monkeypatch, released):
+def before_a_start(config: dict) -> None:
     (settings.TASKS_DIR / T).mkdir()
     (settings.TASKS_DIR / T / "brief.md").write_text("# Brief\n")
+
+
+@pytest.mark.parametrize("prepare, command, stopped", [
+    pytest.param(before_an_override,
+                 lambda config: commands.cmd_override(T, "reviewer", config, auto=True),
+                 ("reviewer", 4), id="override"),
+    pytest.param(before_a_send_back,
+                 lambda config: commands.cmd_send_back(T, config, auto=True, note="fix it"),
+                 ("builder", 5), id="send_back"),
+    pytest.param(before_a_start,
+                 lambda config: commands.cmd_start(T, auto=True, config=config),
+                 ("designer", 1), id="start"),
+])
+def test_each_other_command_that_starts_a_role_also_exits_1_on_a_stop(
+        config, monkeypatch, released, prepare, command, stopped):
+    prepare(config)
     stopped_by_the_limit(monkeypatch, config)
-    assert commands.cmd_start(T, auto=True, config=config) == 1
+    assert command(config) == 1
     assert [(stop["phase"], stop["step"]) for stop in events_of_type(T, db.EVENT_TIME_LIMIT_STOP)] == [
-        ("designer", 1)]
+        stopped]
     assert read_api.status_payload(T, config)["task"]["status"] == "blocked"
 
 
@@ -151,7 +159,7 @@ def test_waiting_card_status_and_json_show_the_stop(config, monkeypatch, capsys,
     assert names == ["start-again", "move-to", "abort", "note"]
 
     status = read_api.status_payload(T, config)
-    assert status["schema_version"] == 4
+    assert status["schema_version"] == 5
     gate = status["gate"]
     assert (gate["state"], gate["kind"], gate["next_phase"]) == (
         "waiting_on_owner", "time_limit", "reviewer")
@@ -202,16 +210,21 @@ def test_the_card_never_reads_the_left_report(config, monkeypatch, released):
     assert "04-reviewer.md" not in read
 
 
-def test_deciding_start_again_clears_the_stop(config, monkeypatch, capsys, released):
+@pytest.mark.parametrize("choice, target, role_started", [
+    pytest.param("start-again", None, "reviewer", id="start_again"),
+    pytest.param("move-to", "builder", "builder", id="move_to"),
+])
+def test_deciding_to_run_a_role_clears_the_stop(config, monkeypatch, released,
+                                                choice, target, role_started):
     stop_the_reviewer(monkeypatch, config)
     ran = []
     monkeypatch.setattr(agents, "run_role",
                         lambda command, cwd, timeout: ran.append(command) or agents.RoleRun(0, False, 5))
-    assert commands.cmd_decide(T, "start-again", 4, "time_limit", None, None, config,
+    assert commands.cmd_decide(T, choice, 4, "time_limit", target, None, config,
                                auto=True) == 0
     status = read_api.status_payload(T, config)
     assert status["task"]["status"] == "in_progress"
-    assert (status["latest_step"]["step"], status["latest_step"]["phase"]) == (5, "reviewer")
+    assert (status["latest_step"]["step"], status["latest_step"]["phase"]) == (5, role_started)
     assert status["gate"]["kind"] != "time_limit"
     assert len(ran) == 1
 
@@ -262,20 +275,6 @@ def test_on_the_files_backend_the_stop_blocks_and_is_said_not_recorded(config, m
     assert status["task"]["status"] == "blocked"
     assert status["gate"]["kind"] == "blocked"
     assert commands.cmd_next(T, auto=True, config=files_config) == 1
-
-
-def test_deciding_move_to_clears_the_stop(config, monkeypatch, released):
-    stop_the_reviewer(monkeypatch, config)
-    ran = []
-    monkeypatch.setattr(agents, "run_role",
-                        lambda command, cwd, timeout: ran.append(command) or agents.RoleRun(0, False, 5))
-    assert commands.cmd_decide(T, "move-to", 4, "time_limit", "builder", None, config,
-                               auto=True) == 0
-    status = read_api.status_payload(T, config)
-    assert status["task"]["status"] == "in_progress"
-    assert (status["latest_step"]["step"], status["latest_step"]["phase"]) == (5, "builder")
-    assert status["gate"]["kind"] != "time_limit"
-    assert len(ran) == 1
 
 
 def test_deciding_abort_closes_the_task_and_keeps_the_stop_in_its_history(config, monkeypatch,

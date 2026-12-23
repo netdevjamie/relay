@@ -1,16 +1,19 @@
 """The commands behind the `relay` CLI: start, next, status, list,
 override, send-back, note, resize, validate, abort, recover,
-register, gate-check, profile, and the phone's waiting, card, show and
-decide.
+register, gate-check, profile, versions, rollback, and the phone's
+waiting, card, show and decide.
 """
 
+import dataclasses
 import fcntl
 import json
 import os
+import platform
 import re
 import sqlite3
 import subprocess
-from contextlib import contextmanager
+import sys
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,17 +25,22 @@ import base_trust
 import board_view
 import db
 import evidence
+import finding_origin
+import install
+import install_layout
 import migrate_legacy
 import proto
+import read_only_ledger
 import risk_hint
 import risk_record
+import running
 import settings
 import sizing
 import agents
 import gate_card
 import read_api
 from settings import (
-    ARBITER, FIRST_PHASE, PIPELINE_ORDER, RELAY_HOME, VALID_PHASES, VALID_STATUSES,
+    ARBITER, FIRST_PHASE, PIPELINE_ORDER, VALID_PHASES, VALID_STATUSES,
     VALID_VERDICTS, _CLI_CMD, _resolve_repo_path, _task_cwd,
     _sqlite_enabled, dump_yaml, get_db_connection, load_yaml, use_read_only_ledger,
 )
@@ -40,7 +48,7 @@ import run_state
 from run_state import (
     _is_agent_artifact, check_state_consistency, count_retry, create_run, dispatch_step,
     find_latest_artifact, get_next_step, init_run_state, load_run_state, parse_frontmatter,
-    record_verdict, reset_retries, save_run_state,
+    reset_retries, save_run_state,
 )
 from routing import (
     GATE_APPROVAL, GATE_ARBITER_ESCALATION, GATE_ARBITER_NEEDS_OWNER, GATE_ARBITER_UNREADABLE,
@@ -52,6 +60,8 @@ from routing import (
 )
 from agents import artifact_name, build_prompt
 import owner_notes
+import parallel_gates
+import timing
 from owner_notes import owner_notes_prompt, read_owner_notes
 from recorded_runs import (
     _test_command_awaits_owner, _test_run_prompt, ensure_test_run, is_test_command_confirmed,
@@ -477,8 +487,6 @@ def cmd_next(task_id: str, auto: bool, config: dict, force_phase: str | None = N
     refusal = base_trust.check_before_step(task_id, state, config)
     if refusal is not None:
         return refusal
-    # Read before the verdict is: reading the latest report records its
-    # verdict in the ledger. True means an earlier `relay next` stopped here.
     already_routed = _latest_verdict_recorded(state)
     finished = _read_latest_verdict(task_id, state, config)
     if not isinstance(finished, FinishedStep):
@@ -487,16 +495,24 @@ def cmd_next(task_id: str, auto: bool, config: dict, force_phase: str | None = N
     with run_state.ledger_writes(task_id, config):  # the deploy decision and its save land together
         planned_deploy = _apply_architect_deploy_flag(task_id, state, finished, config)
         _record_the_verdict(task_id, state, finished, config)
-    test_run = _run_the_tests(task_id, state, finished, config)
+        reroute, origins_not_read = _record_the_reroute(task_id, state, finished, already_routed,
+                                                        config)
+    # Routing, Relay's test run and the gate read the verdict the report was
+    # routed as; the role's own verdict is what was recorded and printed.
+    routed = dataclasses.replace(finished, verdict=reroute.routed_as) if reroute else finished
+    test_run = _run_the_tests(task_id, state, routed, config)
     _risk_hint_after_build(task_id, state, finished, config)
     judgment = _judgment_of_the_step(task_id, state, finished, config)
-    decision = _decide_where_next(task_id, state, finished, config, planned_deploy=planned_deploy,
+    if reroute:
+        print(f"  Origins: {reroute.sentence}")
+    decision = _decide_where_next(task_id, state, routed, config, planned_deploy=planned_deploy,
                                   force_phase=force_phase, test_run=test_run,
-                                  already_routed=already_routed, judgment=judgment)
+                                  already_routed=already_routed, judgment=judgment,
+                                  reroute=reroute, origins_not_read=origins_not_read)
     _record_the_arbiter_outcome(task_id, state, finished, decision, config)
     _record_the_sizing_judgment(task_id, judgment, config)
-    return _act_on_routing(task_id, state, decision, finished, test_run, config, auto,
-                           judgment=judgment)
+    return _act_on_routing(task_id, state, decision, routed, test_run, config, auto,
+                           judgment=judgment, owner_chose=force_phase is not None)
 
 
 def _latest_verdict_recorded(state: dict) -> bool:
@@ -582,7 +598,15 @@ def _read_latest_verdict(task_id: str, state: dict, config: dict) -> FinishedSte
     """The latest report and its verdict, or the exit code after saying
     what is missing: no report at all, or a report with no verdict (1). An
     Arbiter step with no verdict Relay can read stops for the owner (0)."""
-    latest_path, frontmatter = find_latest_artifact(task_id, config)
+    # The SQLite artifact reader syncs a newly arrived verdict. Persist its
+    # follow-ups atomically so a retry cannot lose or duplicate them.
+    conn = get_db_connection() if _sqlite_enabled(config) else None
+    with db.transaction(conn) if conn is not None else nullcontext():
+        previous = db.get_latest_step(conn, task_id) if conn is not None else None
+        latest_path, frontmatter = find_latest_artifact(task_id, config)
+        if previous and previous["verdict"] is None and frontmatter.get("verdict"):
+            finding_origin.record_clean_pass(task_id, previous["phase"], previous["step"],
+                                             frontmatter["verdict"], previous["artifact_filename"])
     if not latest_path:
         print(f"No artifacts found for {task_id}. Run the first agent.")
         return 1
@@ -668,6 +692,13 @@ def _apply_architect_deploy_flag(task_id: str, state: dict, finished: FinishedSt
     return planned_deploy
 
 
+def _record_step_verdict(task_id: str, state: dict, phase: str, step: int, verdict: str,
+                         config: dict) -> None:
+    report = run_state.record_verdict(task_id, state, phase, step, verdict, config)
+    if report is not None:
+        finding_origin.record_clean_pass(task_id, phase, step, verdict, report)
+
+
 def _record_the_verdict(task_id: str, state: dict, finished: FinishedStep, config: dict) -> None:
     """Save the verdict on the step, print what was read, and print
     check_state_consistency's warnings (without stopping)."""
@@ -678,7 +709,7 @@ def _record_the_verdict(task_id: str, state: dict, finished: FinishedStep, confi
         step_warning = None
     else:
         recorded_step, step_warning = _files_backend_step(finished)
-    record_verdict(task_id, state, finished.phase, recorded_step, finished.verdict, config)
+    run_state.record_verdict(task_id, state, finished.phase, recorded_step, finished.verdict, config)
     save_run_state(task_id, state, config)
 
     print(f"Task: {task_id}")
@@ -689,6 +720,21 @@ def _record_the_verdict(task_id: str, state: dict, finished: FinishedStep, confi
         print(f"  {step_warning}")
 
     check_state_consistency(task_id, state, finished.phase, recorded_step or 0)
+
+
+def _record_the_reroute(task_id: str, state: dict, finished: FinishedStep, already_routed: bool,
+                        config: dict):
+    """Whether the report's verdict rests only on findings already on the
+    base, by its own origin tags (finding_origin.py), as (reroute, why its
+    origins were not read). A reroute is recorded once, with its
+    follow-ups, beside the verdict, and marked on the step in memory."""
+    step = _judged_step(state, finished, config)
+    reroute, origins_not_read = finding_origin.reroute_for_step(
+        task_id, finished.phase, step, finished.verdict, finished.path.name, already_routed, config)
+    if reroute:
+        finding_origin.record(task_id, reroute)
+        run_state.record_routed_as(state, finished.phase, step, reroute.routed_as)
+    return reroute, origins_not_read
 
 
 def _files_backend_step(finished: FinishedStep) -> tuple[int, str | None]:
@@ -781,9 +827,11 @@ def _record_the_sizing_judgment(task_id: str, judgment, config: dict) -> None:
 
 def _decide_where_next(task_id: str, state: dict, finished: FinishedStep, config: dict, *,
                        planned_deploy: bool | None, force_phase: str | None,
-                       test_run: dict | None, already_routed: bool, judgment=None):
+                       test_run: dict | None, already_routed: bool, judgment=None,
+                       reroute=None, origins_not_read: str | None = None):
     """Routing's decision for the step (routing.py decides; this only
-    gathers what it reads), with its reason printed."""
+    gathers what it reads), with its reason printed. For a rerouted report,
+    `finished` carries the verdict it was routed as."""
     test_runs = read_test_runs(task_id, config)
     arbiter_report = (_arbiter_report_to_route_on(task_id, finished, config)
                       if finished.phase == ARBITER else None)
@@ -796,9 +844,33 @@ def _decide_where_next(task_id: str, state: dict, finished: FinishedStep, config
                               latest_task_test_run=test_runs[-1] if test_runs else None,
                               loop_counts=arbiter.loop_counts(state.get("history"), test_runs,
                                                               VERDICTS_RELAY_TESTS),
-                              already_routed=already_routed, judgment=judgment)
+                              already_routed=already_routed, judgment=judgment,
+                              reroute=reroute, origins_not_read=origins_not_read,
+                              security_stands_at=_security_stands_at(task_id, state, finished,
+                                                                     config),
+                              security_report_waiting=_security_report_beside(
+                                  task_id, state, finished, config) is not None)
     print(f"  Routing: {gate_card.printable(decision.reason, REASON_PRINT_LIMIT)}")
     return decision
+
+
+def _security_stands_at(task_id: str, state: dict, finished: FinishedStep, config: dict) -> int | None:
+    """The step of a Security pass from beside the Reviewer that still
+    stands (parallel_gates.stands_at). Only a Tester's report, or the
+    Arbiter's ruling on one, routes on it, so nothing is read for another."""
+    if finished.phase not in ("tester", ARBITER):
+        return None
+    return parallel_gates.stands_at(task_id, state, config)
+
+
+def _security_report_beside(task_id: str, state: dict, finished: FinishedStep, config: dict):
+    """Security's finished report from the run beside this Reviewer step,
+    while Relay may still use it (parallel_gates.waiting_report); None for
+    any other step."""
+    if finished.phase != "reviewer":
+        return None
+    return parallel_gates.waiting_report(task_id, state, _judged_step(state, finished, config),
+                                         config)
 
 
 def _arbiter_report_to_route_on(task_id: str, finished: FinishedStep, config: dict) -> dict:
@@ -843,13 +915,27 @@ def _record_the_arbiter_outcome(task_id: str, state: dict, finished: FinishedSte
                                      report=finished.path.name, problem=decision.arbiter_problem)
 
 
+def _stale_approval(task_id: str, config: dict) -> bool:
+    if _sqlite_enabled(config):
+        problem = db.release_refusal(get_db_connection(), task_id)
+        if problem:
+            print(f"Error: {problem}")
+            return True
+    return False
+
+
 def _act_on_routing(task_id: str, state: dict, decision, finished: FinishedStep,
-                    test_run: dict | None, config: dict, auto: bool, judgment=None) -> int:
+                    test_run: dict | None, config: dict, auto: bool, judgment=None,
+                    owner_chose: bool = False) -> int:
     """Do what routing decided: close the task, stop for the owner (at a
     gate or at the limit on automatic rounds), or start the next phase.
     `judgment` is what the report said of the sizing, when it was a
     judging role's. Returns the exit code: 0, or the next agent's when it
     is run and fails."""
+    if (decision.outcome in (ROUTE_COMPLETE, ROUTE_COMPLETE_SKIPPING_OPS) or
+            decision.next_phase == "ops" or decision.gate_kind == GATE_DEPLOY_APPROVAL):
+        if _stale_approval(task_id, config):
+            return 1
     if decision.outcome == ROUTE_COMPLETE:
         _close(state)
         save_run_state(task_id, state, config)
@@ -858,8 +944,11 @@ def _act_on_routing(task_id: str, state: dict, decision, finished: FinishedStep,
         return 0
 
     if decision.redirected_to_tester:
-        print(f"\n  No Tester step since the last build (task predates the new order). "
-              f"Running the Tester next.")
+        if _judged_step(state, finished, config) in parallel_gates.adopted_steps(task_id, config):
+            print(f"\n  Security ran beside the Reviewer on this build. Running the Tester next.")
+        else:
+            print(f"\n  No Tester step since the last build (task predates the new order). "
+                  f"Running the Tester next.")
 
     if decision.outcome == ROUTE_COMPLETE_SKIPPING_OPS:  # Ops runs only for deploy tasks
         print(f"\n  No deploy intent set. Skipping ops.")
@@ -881,11 +970,35 @@ def _act_on_routing(task_id: str, state: dict, decision, finished: FinishedStep,
     extra_prompt = (risk_record.raise_words(judgment, finished.path.name)
                     if decision.architect_for_raise and judgment
                     else _words_after_the_ruling(decision, finished))
+    answers = _reports_this_round_answers(task_id, state, decision, finished, test_run, config)
+    beside = (None if owner_chose or decision.architect_for_raise
+              else _security_report_beside(task_id, state, finished, config))
+    if beside and decision.next_phase == parallel_gates.PHASE:
+        return _route_on_the_security_report(task_id, state, beside, config, auto)
+    if (beside and decision.next_phase == "builder"
+            and (parallel_gates.PHASE, beside.verdict) in arbiter.HIGH_VERDICTS):
+        parallel_gates.record_handed_to_builder(task_id, beside)
+        print(f"\n  Security ran beside the Reviewer and its report holds a high. "
+              f"The Builder is handed it too: {beside.path}")
+        answers += (str(beside.path),)
+        extra_prompt += parallel_gates.builder_words(beside.path)
     return _dispatch_next(task_id, state, decision.next_phase, test_run=test_run,
                           counts_as_retry=decision.counts_as_retry, config=config, auto=auto,
-                          answers=_reports_this_round_answers(task_id, state, decision, finished,
-                                                              test_run, config),
-                          extra_prompt=extra_prompt)
+                          answers=answers, extra_prompt=extra_prompt,
+                          security_beside=(auto and not owner_chose and finished.phase == "builder"
+                                           and decision.next_phase == "reviewer"))
+
+
+def _route_on_the_security_report(task_id: str, state: dict, beside, config: dict,
+                                  auto: bool) -> int:
+    """The Reviewer passed and Security's report from beside it is ready:
+    it becomes the next step, and `relay next` routes on it at once, as it
+    routes any Security report."""
+    step, name = parallel_gates.adopt(task_id, state, beside, config)
+    print(f"\n  Security ran beside the Reviewer on {beside.commit[:12]}. Its report is step "
+          f"{step}: {name}")
+    print()
+    return cmd_next(task_id, auto, config)
 
 
 def _words_after_the_ruling(decision, finished: FinishedStep) -> str:
@@ -1061,12 +1174,21 @@ def _print_how_testing_changed(test_run: dict, accepts: str = APPROVAL_ACCEPTS) 
 
 def _dispatch_next(task_id: str, state: dict, next_phase: str, *, test_run: dict | None,
                    counts_as_retry: bool, config: dict, auto: bool,
-                   answers: tuple[str, ...] = (), extra_prompt: str = "") -> int:
+                   answers: tuple[str, ...] = (), extra_prompt: str = "",
+                   security_beside: bool = False) -> int:
     """Start the phase routing chose: count the round when nobody chose it,
     record the step and run its agent. `extra_prompt` is said to this step
     only. The round, the step and the save commit together; the agent runs
-    after. Returns the agent's exit code."""
+    after. `security_beside` asks for Security to run at the same time
+    where the task allows it (parallel_gates.py). Returns the agent's exit
+    code."""
     sizing_check = risk_record.sizing_prompt(task_id, state, next_phase, config)
+    beside_commit = None
+    if security_beside:
+        beside_commit, why_not = parallel_gates.start_check(task_id, state, config)
+        if why_not:
+            print(f"\n  Security is not started beside the Reviewer: {why_not}. "
+                  "It runs in its usual place.")
     with run_state.ledger_writes(task_id, config):
         if counts_as_retry:
             count_retry(task_id, state, next_phase, config)
@@ -1086,8 +1208,36 @@ def _dispatch_next(task_id: str, state: dict, next_phase: str, *, test_run: dict
     print(f"\n  Next phase: {next_phase}")
     print(f"  Artifact: {name}")
 
+    if beside_commit:
+        return _run_with_security_beside(task_id, state, next_phase, step, prompt, beside_commit,
+                                         test_run, config)
     return agents.invoke_agent(next_phase, task_id, prompt, config, auto, cwd=_task_cwd(state),
                                step=step)
+
+
+def _run_with_security_beside(task_id: str, state: dict, phase: str, step: int, prompt: str,
+                              commit: str, test_run: dict | None, config: dict) -> int:
+    """Run the step's role and Security at the same time under --auto, then
+    record how Security's run ended. Security writes to a holding file and
+    is no step: `relay next` decides what its report is once the step's own
+    report is routed. Returns the step's role's exit code."""
+    holding = parallel_gates.holding_name(step)
+    parallel_gates.prepare_holding_file(task_id, step)
+    security_prompt = build_prompt(parallel_gates.PHASE, task_id, step + 1, holding, state=state,
+                                   config=config)
+    security_prompt += _test_run_prompt(task_id, test_run, parallel_gates.PHASE)
+    security_prompt += owner_notes_prompt(task_id, config)
+    security_prompt += arbiter_record.accepted_items_prompt(task_id, config)
+    security_prompt += parallel_gates.beside_words(commit)
+    print(f"  Security runs beside it on {commit[:12]} (holding file: {holding})")
+    code, alongside = agents.invoke_agent_with_another(
+        phase, task_id, prompt, config, other_phase=parallel_gates.PHASE,
+        other_prompt=security_prompt, cwd=_task_cwd(state), step=step)
+    if alongside is not None:
+        print()
+        _print_lines(parallel_gates.ran_lines(
+            parallel_gates.record_ran(task_id, step, commit, alongside)), indent="  ")
+    return code
 
 
 def _what_this_role_is_handed(task_id: str, state: dict, phase: str, step: int,
@@ -1137,10 +1287,19 @@ def cmd_status(task_id: str, config: dict):
     history = state.get("history", [])
     if history:
         print(f"\n  History:")
+        durations = timing.step_durations(task_id, config)
         for entry in history:
             if isinstance(entry, dict):
                 v = f" -> {gate_card.printable(entry['verdict'])}" if entry.get("verdict") else ""
-                print(f"    {entry.get('step', '?'):02d} {entry.get('phase', '?')}{v} ({entry.get('timestamp', '?')})")
+                took = (f", took {timing.in_words(durations[entry['step']])}"
+                        if isinstance(entry.get("step"), int) and entry["step"] in durations
+                        else "")
+                print(f"    {entry.get('step', '?'):02d} {entry.get('phase', '?')}{v} ({entry.get('timestamp', '?')}{took})")
+        by_phase = timing.seconds_by_phase(history, durations)
+        if by_phase:
+            print(f"\n  Time by phase (dispatch to report; includes any sleep noted below):")
+            for phase, seconds in by_phase.items():
+                print(f"    {phase}: {timing.in_words(seconds)}")
 
     owner_notes = read_owner_notes(task_id, config)
     if owner_notes:
@@ -1164,8 +1323,14 @@ def cmd_status(task_id: str, config: dict):
         for stop in time_limit_stops:
             print(f"    step {stop['step']} ({stop['phase']}): ran "
                   f"{board_view._duration_words(stop.get('ran_seconds'))}, past its "
-                  f"{agents.limit_in_words(stop.get('limit_seconds'))} limit, "
+                  f"{agents.limit_in_words(stop.get('limit_seconds'))} limit"
+                  f"{_limit_source_words(stop.get('limit_source'))}, "
                   f"at {stop['stopped_at']}")
+
+    beside = parallel_gates.status_lines(task_id, config)
+    if beside:
+        print(f"\n  Security beside the Reviewer:")
+        _print_lines(beside, indent="    ")
 
     test_runs = read_test_runs(task_id, config)
     if test_runs:
@@ -1175,7 +1340,9 @@ def cmd_status(task_id: str, config: dict):
 
     _print_builder_steps(arbiter.loop_counts(history, test_runs, VERDICTS_RELAY_TESTS))
     _print_rulings(arbiter_record.read_rulings(task_id, config))
-    _print_accepted(arbiter_record.read_follow_ups(task_id, config))
+    follow_ups = arbiter_record.read_follow_ups(task_id, config)
+    _print_accepted(follow_ups)
+    _print_recorded_by_relay(follow_ups, finding_origin.read_reroutes(task_id, config))
 
     # Show artifacts
     task_dir = settings.TASKS_DIR / task_id
@@ -1188,6 +1355,12 @@ def cmd_status(task_id: str, config: dict):
                 verdict = fm.get("verdict", "")
                 v_str = f" [{gate_card.printable(verdict)}]" if verdict else ""
                 print(f"    {gate_card.printable(a)}{v_str}")
+
+
+def _limit_source_words(source) -> str:
+    """" (roles.builder.timeout_seconds)" for a stop that recorded where
+    its limit came from; empty for one from before that was recorded."""
+    return f" ({gate_card.printable(source)})" if isinstance(source, str) and source else ""
 
 
 def _counts_line(counts: dict) -> str:
@@ -1233,8 +1406,15 @@ def _print_rulings(rulings: list[dict]) -> None:
               f"{gate_card.printable(latest['problem'] or '', arbiter.MOST_REASON_CHARACTERS)}")
 
 
+RECORDED_BY_RELAY_HEADING = ("Already on the base (recorded by Relay from the role's tag, not "
+                             "accepted by you):")
+
+
 def _print_accepted(items: list[dict]) -> None:
-    """`relay status`'s accepted and logged items, each with its source."""
+    """`relay status`'s accepted and logged items, each with its source.
+    What Relay recorded from a role's tag has its own heading
+    (_print_recorded_by_relay): nobody accepted it."""
+    items = [item for item in items if item["source"] != arbiter_record.SOURCE_RELAY]
     if not items:
         return
     print(f"\n  Accepted and logged:")
@@ -1242,6 +1422,20 @@ def _print_accepted(items: list[dict]) -> None:
         source = "the Arbiter" if item["source"] == arbiter_record.SOURCE_ARBITER else "the owner"
         print(f"    step {item['step']}, {source}: "
               f"{gate_card.printable(item['text'], arbiter.MOST_ITEM_CHARACTERS)}")
+
+
+def _print_recorded_by_relay(items: list[dict], reroutes: list[dict]) -> None:
+    """`relay status`'s findings Relay recorded as already on the base, by
+    the role's own tag, and each report it routed on them."""
+    recorded = [item for item in items if item["source"] == arbiter_record.SOURCE_RELAY]
+    if not recorded and not reroutes:
+        return
+    print(f"\n  {RECORDED_BY_RELAY_HEADING}")
+    for item in recorded:
+        print(f"    step {item['step']}, {gate_card.printable(item['severity'] or 'not rated')}: "
+              f"{gate_card.printable(item['text'], arbiter.MOST_ITEM_CHARACTERS)}")
+    for reroute in reroutes:
+        print(f"    step {reroute['step']}: {gate_card.printable(reroute['sentence'])}")
 
 
 def cmd_list(config: dict):
@@ -1337,6 +1531,8 @@ def _override_into(task_id: str, state: dict, phase: str, note: str | None, gate
     stopped_phase = gate["next_phase"] if gate["kind"] == GATE_RETRY_LIMIT else None
     sizing_check = risk_record.sizing_prompt(task_id, state, phase, config)
     with run_state.ledger_writes(task_id, config):
+        if phase in ("ops", "done") and _stale_approval(task_id, config):
+            return 1
         _record_the_verdict_moved_past(task_id, state, latest_step, config)
         if _sqlite_enabled(config):
             if log_items:
@@ -1391,8 +1587,8 @@ def _record_the_verdict_moved_past(task_id: str, state: dict, latest_step: dict 
     the report the owner moved past."""
     if not latest_step or latest_step["recorded"] or latest_step["verdict"] is None:
         return
-    record_verdict(task_id, state, latest_step["phase"], latest_step["step"],
-                   latest_step["verdict"], config)
+    _record_step_verdict(task_id, state, latest_step["phase"], latest_step["step"],
+                         latest_step["verdict"], config)
 
 
 def cmd_send_back(task_id: str, config: dict, auto: bool = False,
@@ -1456,7 +1652,7 @@ def _send_back(task_id: str, state: dict, latest_step: dict, rework_phase: str,
     # recorded, or nothing changed. Once committed, running send-back again
     # is refused, so one decision can never be recorded twice.
     with run_state.ledger_writes(task_id, config):
-        record_verdict(task_id, state, phase, latest_step["step"], verdict, config)
+        _record_step_verdict(task_id, state, phase, latest_step["step"], verdict, config)
         reset_retries(state, rework_phase)
         state["status"] = "in_progress"
 
@@ -1621,7 +1817,7 @@ def cmd_resize(task_id: str, config: dict, size: str | None, risky: str | None,
 
 def _stop_for_owner(task_id: str, config: dict) -> None:
     """Where `relay next` stops for the owner: the card, then one line that
-    is the same at every gate, so a session driving Relay knows to ask the owner."""
+    is the same at every gate, so a session driving Relay knows to ask him."""
     print()
     _print_lines(gate_card.card_lines(task_id, config, datetime.now()))
     print(gate_card.STOP_LINE)
@@ -1946,8 +2142,9 @@ def cmd_recover(config: dict, task_id: str | None = None, init: bool = False,
     db_path = settings._db_path()
     # Reconciliation validates against the state-machine enums. Ordinary
     # commands register them when they open a connection, but a dry run
-    # never opens one, so register them here too (idempotent).
-    db.configure(VALID_PHASES, VALID_VERDICTS, VALID_STATUSES)
+    # never opens one, so register them here too (idempotent). The same
+    # call holds a ledger upgrade back while something still runs.
+    settings.configure_ledger()
 
     if regenerate_projections:
         # Regenerating a projection presupposes the canonical database it
@@ -2199,7 +2396,7 @@ def cmd_profile(alias_or_path: str, as_json: bool) -> int:
         targets = [target["name"] for target in payload["profile"].get("deploy_targets") or []]
         print(f"  Deploy targets: {', '.join(targets) if targets else 'none'}")
     elif not payload["found"]:
-        print(f"  Start from: {RELAY_HOME / 'templates' / 'profile.yaml'}")
+        print(f"  Start from: {settings.VERSION_DIR / 'templates' / 'profile.yaml'}")
     return 0 if payload["valid"] else 1
 
 
@@ -2234,3 +2431,95 @@ def run_json_command(command: str, task_id: str | None, config: dict) -> int:
         return 1
     print(document)
     return 0
+
+
+# ---------------------------------------------------------------------------
+# relay versions, relay rollback
+# ---------------------------------------------------------------------------
+
+def _version_line(manifest: dict) -> str:
+    """"<id> (commit abc, installed <time>)" from a manifest, printing only
+    what has the shape an install writes."""
+    commit = manifest.get("commit")
+    commit = commit if isinstance(commit, str) and install.COMMIT_PATTERN.match(commit) else None
+    clean = manifest.get("clean") if isinstance(manifest.get("clean"), bool) else None
+    if manifest.get("layout") == "in-place":
+        source = "the code that was installed in place"
+    else:
+        source = install.describe_commit(commit, clean)
+    installed = manifest.get("installed_at")
+    installed = installed if install_layout.parse_utc(installed) else "at an unknown time"
+    return f"{manifest['id']} ({source}, installed {installed}, {_interpreter_text(manifest)})"
+
+
+def _interpreter_text(manifest: dict) -> str:
+    """"Python 3.13.15 with SQLite 3.53.1", printed only when both have
+    the shape of a version."""
+    python, sqlite = manifest.get("python"), manifest.get("sqlite")
+    if all(isinstance(text, str) and install.VERSION_TEXT.fullmatch(text) for text in (python, sqlite)):
+        return f"Python {python} with SQLite {sqlite}"
+    return "interpreter not recorded"
+
+
+def _ledger_line(live_manifest: dict, now: datetime) -> str:
+    ledger = settings._db_path()
+    if not ledger.exists():
+        return "Ledger: no ledger yet"
+    try:
+        connection = read_only_ledger.open_read_only(ledger)
+        try:
+            found = connection.execute("PRAGMA user_version").fetchone()[0]
+            latest = live_manifest.get("ledger_version")
+            if not isinstance(latest, int) or found >= latest:
+                return f"Ledger: version {found}"
+            holders = running.what_holds_the_upgrade(settings.RELAY_HOME, connection, settings.TASKS_DIR,
+                                                     now, own_version=settings.VERSION_ID)
+        finally:
+            connection.close()
+    except sqlite3.Error as problem:
+        return f"Ledger: its version could not be read ({problem})"
+    if holders:
+        return f"Ledger: version {found}, upgrade to {latest} pending, held by: {'; '.join(holders)}"
+    return f"Ledger: version {found}, upgrade to {latest} pending; the next command that writes upgrades it"
+
+
+def cmd_versions() -> int:
+    """`relay versions`: which version this command ran on, the live one,
+    every version kept and what uses it, whether ~/.claude/agents holds the
+    live version's role files, and the ledger's version and any upgrade
+    waiting. Reads only; never opens the ledger for writing."""
+    relay_home = settings.RELAY_HOME
+    where = settings.VERSION_ID or f"the checkout at {settings.VERSION_DIR}"
+    print(f"This command ran on {where} (Python {platform.python_version()}, "
+          f"SQLite {sqlite3.sqlite_version}, {sys.executable})")
+    live = install_layout.live_version(relay_home)
+    live_manifest = install_layout.read_manifest(install_layout.version_dir(relay_home, live)) if live else None
+    if live_manifest is None:
+        print("This install is not versioned yet; ./setup.sh moves it to the versioned layout.")
+        return 0
+    now = datetime.now(timezone.utc)
+    print(f"Live: {_version_line(live_manifest)}")
+    in_use = running.versions_in_use(relay_home, settings._db_path(), settings.TASKS_DIR, now)
+    print("Kept:")
+    for version in reversed(install_layout.kept_versions(relay_home)):
+        manifest = install_layout.read_manifest(install_layout.version_dir(relay_home, version))
+        users = in_use.by_version.get(version)
+        mark = " [live]" if version == live else ""
+        print(f"  {_version_line(manifest)}{mark}" + (f": in use by {'; '.join(users)}" if users else ""))
+    if in_use.cannot_tell:
+        print(f"  Which versions are in use cannot be told: {in_use.cannot_tell}.")
+    differing = install_layout.role_files_differing(Path.home(), install_layout.version_dir(relay_home, live))
+    agents_folder = install_layout.agents_folder(Path.home())
+    if differing:
+        print(f"Role files in {agents_folder}: {', '.join(differing)} do not match the live version: "
+              f"run `relay rollback {live}` to put them back")
+    else:
+        print(f"Role files in {agents_folder}: match {live}")
+    print(_ledger_line(live_manifest, now))
+    return 0
+
+
+def cmd_rollback(target: str | None) -> int:
+    """`relay rollback [<version>]`: make the version before the live one,
+    or the one named, live again (install.roll_back). Returns the exit code."""
+    return install.roll_back(settings.RELAY_HOME, Path.home(), target)

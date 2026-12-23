@@ -2,12 +2,12 @@
 """Ask a second AI to review a document, with Relay's project context.
 
 Sends the context pack (context/PROJECT.md, context/DECISIONS.md, a freshly
-generated state summary) plus the target document to a reviewer model, and
-saves the review under reviews/ (git-ignored). Reviews are bounded spot
-checks: the reviewer reports at most three issues, ranked by consequence,
-and may say no changes are needed.
+generated state summary) plus the target document to a model on OpenRouter,
+and saves the review under reviews/. Reviews are bounded spot checks: the
+reviewer reports at most three issues, ranked by consequence, and may say
+no changes are needed.
 
-Two engines, both stateless (the reviewer keeps nothing between runs):
+Two engines, both stateless (the reviewer stays "dumb between projects"):
   claude      (default) a separate headless Claude Code session run from an
               empty temp folder: no tools, no settings, no CLAUDE.md, no
               memory, no MCP servers, no saved session. It sees only the
@@ -95,10 +95,17 @@ def run_quietly(command: list[str]) -> str:
 
 
 def build_state_summary() -> str:
-    """A fresh snapshot of where the project is: its recent commits.
-    Generated on every call, never stored."""
+    """A fresh snapshot of where the project is: recent commits and the
+    current sprint on the board. Generated on every call, never stored."""
     recent_commits = run_quietly(["git", "log", "--oneline", "-10"])
+    sprint_cards = run_quietly([
+        "gh", "project", "item-list", "1", "--owner", "netdevjamie", "--format", "json",
+        "-L", "100", "-q",
+        '.items[] | select(.status == "This Sprint" or .status == "In Progress" '
+        'or .status == "Waiting on Jamie") | "- [\\(.status)] \\(.title)"',
+    ])
     return (f"# Current state (generated {datetime.now():%Y-%m-%d %H:%M})\n\n"
+            f"## Current sprint\n{sprint_cards or '(none)'}\n\n"
             f"## Recent commits\n{recent_commits}\n")
 
 

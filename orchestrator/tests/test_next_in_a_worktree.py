@@ -17,7 +17,7 @@ import settings
 from tests.cli_edge import run_relay
 from tests.git_fixtures import build_in
 from tests.hostile_yaml import BAD_VALUE_NAMES, BAD_VALUES, SECURITYS_MERGE_KEYS
-from tests.test_send_back import config  # noqa: F401  (a fixture)
+from tests.walk_fixtures import config  # noqa: F401  (a fixture)
 import project_profile
 
 CLI = settings._CLI_CMD
@@ -93,6 +93,17 @@ def commit_all(repo: Path, message: str) -> None:
     git(repo, "commit", "-q", "-m", message)
 
 
+# Two of the five texts Relay does not read walk the whole command here: the
+# merge keys and one value YAML cannot build. Each of the five is held at the
+# reader itself: the branch's profile by TestAProfileRelayDoesNotRead in
+# test_project_profile.py, the base's by
+# test_a_base_profile_relay_does_not_read_gives_no_base_command_and_never_raises
+# in test_evidence.py.
+A_VALUE_YAML_CANNOT_BUILD = "!!float abc"
+HOSTILE_PROFILES = [SECURITYS_MERGE_KEYS, BAD_VALUES[BAD_VALUE_NAMES.index(A_VALUE_YAML_CANNOT_BUILD)]]
+HOSTILE_PROFILE_NAMES = ["Security's merge keys", A_VALUE_YAML_CANNOT_BUILD]
+
+
 def test_a_branch_profile_over_the_size_limit_stops_the_test_run(config, capsys, tmp_path):
     repo = repo_with(tmp_path, REPO_PROFILE)
     builder_running("larger", config, repo)
@@ -119,8 +130,7 @@ def test_a_branch_profile_holding_a_date_yaml_cannot_build_does_not_end_next_in_
     assert where("bad-date", config) == ("in_progress", "architect")
 
 
-@pytest.mark.parametrize("hostile", [SECURITYS_MERGE_KEYS, *BAD_VALUES],
-                         ids=["Security's merge keys", *BAD_VALUE_NAMES])
+@pytest.mark.parametrize("hostile", HOSTILE_PROFILES, ids=HOSTILE_PROFILE_NAMES)
 def test_a_branch_profile_relay_does_not_read_stops_the_test_run_and_never_ends_next_in_an_error(
         config, capsys, tmp_path, hostile):
     """The branch's profile is not read: the test run refuses the branch as
@@ -137,8 +147,7 @@ def test_a_branch_profile_relay_does_not_read_stops_the_test_run_and_never_ends_
     assert where("hostile", config) == ("in_progress", "builder")
 
 
-@pytest.mark.parametrize("hostile", [SECURITYS_MERGE_KEYS, *BAD_VALUES],
-                         ids=["Security's merge keys", *BAD_VALUE_NAMES])
+@pytest.mark.parametrize("hostile", HOSTILE_PROFILES, ids=HOSTILE_PROFILE_NAMES)
 def test_a_base_profile_relay_does_not_read_flags_the_test_command_and_never_ends_next_in_an_error(
         config, capsys, tmp_path, hostile):
     """The profile at the task's base gives no base command, so the

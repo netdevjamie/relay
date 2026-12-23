@@ -16,7 +16,7 @@ import read_api
 import relay
 from tests.cli_edge import run_relay
 import settings
-from tests.test_send_back import (  # noqa: F401
+from tests.walk_fixtures import (  # noqa: F401
     UP_TO_REVIEW, config, events_of_type, finish_step, task_at, the_arbiter_escalates,
 )
 

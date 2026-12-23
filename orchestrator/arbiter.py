@@ -51,6 +51,31 @@ WARNING_VERDICTS = {
     ("security", "findings"),
 }
 
+# The lower verdicts each blocking or warning verdict may be routed as when
+# the role's own origin tags show it rests only on findings already on the
+# base (finding_origin.py). ("security", "critical-findings") is left out on
+# purpose: a Security high routes as it is, whatever its origin.
+REROUTES = {
+    ("reviewer", "changes_requested"): ("approved_with_warnings", "approved"),
+    ("tester", "fail"): ("pass_with_concerns", "pass"),
+    ("reviewer", "approved_with_warnings"): ("approved",),
+    ("tester", "pass_with_concerns"): ("pass",),
+    ("security", "findings"): ("secure",),
+}
+
+
+def routed_verdict(entry: dict):
+    """The verdict a history entry is routed on: the `routed_as` Relay
+    recorded for it (db.get_history) when REROUTES allows that verdict for
+    the role's own, else the role's own verdict. A hand-edited ledger can
+    therefore never lift a Security high or turn a verdict into one it
+    could not be routed as."""
+    verdict = entry.get("verdict")
+    routed_as = entry.get("routed_as")
+    if routed_as in REROUTES.get((entry.get("phase"), verdict), ()):
+        return routed_as
+    return verdict
+
 # How many review loops run on one plan before the Arbiter is called: the
 # owner's number, plumbing, not the Arbiter's judgment. Read as
 # arbiter.REVIEW_LOOPS_BEFORE_THE_ARBITER, so a test can replace it.
@@ -118,9 +143,10 @@ def trigger_of(history, arbiter_step: int) -> Trigger | None:
     for entry in reversed(steps_in_order(history)):
         if entry["step"] >= arbiter_step:
             continue
-        situation = situation_of(entry.get("phase"), entry.get("verdict"))
+        verdict = routed_verdict(entry)
+        situation = situation_of(entry.get("phase"), verdict)
         if situation:
-            return Trigger(entry["step"], entry["phase"], entry["verdict"], situation)
+            return Trigger(entry["step"], entry["phase"], verdict, situation)
     return None
 
 
@@ -329,8 +355,9 @@ def _run_failed_at(test_runs, step: int) -> bool:
 
 def _builder_step(entry: dict, before: dict, history, test_runs,
                   verdicts_relay_tests) -> BuilderStep:
-    """Why the Builder step `entry` ran, read from the step `before` it."""
-    phase, verdict = before.get("phase"), before.get("verdict")
+    """Why the Builder step `entry` ran, read from the step `before` it,
+    by the verdict that step was routed on."""
+    phase, verdict = before.get("phase"), routed_verdict(before)
     if phase in PLANNING_PHASES:
         return BuilderStep(entry["step"], CAUSE_AFTER_REPLAN)
     if phase == "arbiter":

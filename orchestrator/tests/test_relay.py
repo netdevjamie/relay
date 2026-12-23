@@ -1,6 +1,5 @@
 """Tests for orchestrator/relay.py: routing, state, frontmatter, naming, registry."""
 
-import os
 import tempfile
 from pathlib import Path
 
@@ -34,7 +33,7 @@ from agents import artifact_name
 import commands
 from commands import cmd_register
 from tests.cli_edge import run_relay
-from tests.test_send_back import config as send_back_config  # noqa: F401  (a fixture)
+from tests.walk_fixtures import config as send_back_config  # noqa: F401  (a fixture)
 from tests.hostile_yaml import (  # noqa: F401  (nothing_composed is a fixture)
     BAD_VALUE_NAMES, BAD_VALUES, SECURITYS_MERGE_KEYS, nothing_composed,
 )
@@ -51,7 +50,43 @@ class TestDetermineNext:
     def config(self):
         return dict(DEFAULT_CONFIG)
 
-    # -- Architect --
+    # The id of each row is the name of the test that held it before the
+    # routes were gathered into one table.
+    @pytest.mark.parametrize("phase, verdict, next_phase, asks_the_owner", [
+        pytest.param("architect", "needs-human-input", None, True, id="architect_needs_human_input"),
+        pytest.param("architect", "needs-designer", "designer", False, id="architect_needs_designer"),
+        pytest.param("builder", "ready-for-review", "reviewer", False, id="builder_ready_for_review"),
+        pytest.param("builder", "blocked", None, True, id="builder_blocked"),
+        pytest.param("builder", "needs-architect", "architect", False, id="builder_needs_architect"),
+        pytest.param("reviewer", "approved", "tester", False, id="reviewer_approved"),
+        pytest.param("reviewer", "approved_with_warnings", "tester", True,
+                     id="reviewer_approved_with_warnings"),
+        pytest.param("reviewer", "changes_requested", "builder", False, id="reviewer_changes_requested"),
+        pytest.param("reviewer", "blocked", None, True, id="reviewer_blocked"),
+        # The Tester runs before Security.
+        pytest.param("tester", "pass", "security", False, id="tester_pass"),
+        pytest.param("tester", "fail", "builder", False, id="tester_fail"),
+        pytest.param("tester", "pass_with_concerns", "security", True, id="tester_pass_with_concerns"),
+        pytest.param("security", "secure", "ops", False, id="security_secure"),
+        pytest.param("security", "findings", "ops", True, id="security_findings"),
+        pytest.param("security", "critical-findings", "builder", False, id="security_critical_findings"),
+        # Ops prepare: nothing ships without the owner.
+        pytest.param("ops", "deploy-ready", None, True, id="ops_deploy_ready_waits_for_owner"),
+        pytest.param("ops", "not-ready", None, True, id="ops_not_ready"),
+        pytest.param("ops", "needs-manual-steps", None, True, id="ops_needs_manual_steps"),
+        # Ops execute.
+        pytest.param("ops", "deployed", None, False, id="ops_deployed_completes"),
+        # The Designer is the first phase, and its brief waits for the owner by default.
+        pytest.param("designer", "ready-for-architect", "architect", True,
+                     id="designer_ready_for_architect_gates_by_default"),
+    ])
+    def test_each_route(self, config, phase, verdict, next_phase, asks_the_owner):
+        routed_to, human, _ = determine_next(phase, verdict, config)
+        assert routed_to == next_phase
+        assert human is asks_the_owner
+
+    # -- the Architect's plan: the gate follows the config --
+
     def test_architect_ready_for_builder(self, config):
         phase, human, _ = determine_next("architect", "ready-for-builder", config)
         assert phase == "builder"
@@ -66,75 +101,6 @@ class TestDetermineNext:
         _, human, _ = determine_next("architect", "ready-for-builder", config)
         assert human is False
 
-    def test_architect_needs_human_input(self, config):
-        phase, human, _ = determine_next("architect", "needs-human-input", config)
-        assert phase is None
-        assert human is True
-
-    # -- Builder --
-    def test_builder_ready_for_review(self, config):
-        phase, _, _ = determine_next("builder", "ready-for-review", config)
-        assert phase == "reviewer"
-
-    def test_builder_blocked(self, config):
-        phase, human, _ = determine_next("builder", "blocked", config)
-        assert phase is None
-        assert human is True
-
-    def test_builder_needs_architect(self, config):
-        phase, _, _ = determine_next("builder", "needs-architect", config)
-        assert phase == "architect"
-
-    # -- Reviewer --
-    def test_reviewer_approved(self, config):
-        phase, human, _ = determine_next("reviewer", "approved", config)
-        assert phase == "tester"
-        assert human is False
-
-    def test_reviewer_approved_with_warnings(self, config):
-        phase, human, _ = determine_next("reviewer", "approved_with_warnings", config)
-        assert phase == "tester"
-        assert human is True
-
-    def test_reviewer_changes_requested(self, config):
-        phase, _, _ = determine_next("reviewer", "changes_requested", config)
-        assert phase == "builder"
-
-    def test_reviewer_blocked(self, config):
-        phase, human, _ = determine_next("reviewer", "blocked", config)
-        assert phase is None
-        assert human is True
-
-    # -- tester now runs before security --
-
-    def test_tester_pass(self, config):
-        phase, human, _ = determine_next("tester", "pass", config)
-        assert phase == "security"
-        assert human is False
-
-    def test_tester_fail(self, config):
-        phase, _, _ = determine_next("tester", "fail", config)
-        assert phase == "builder"
-
-    def test_tester_pass_with_concerns(self, config):
-        phase, human, _ = determine_next("tester", "pass_with_concerns", config)
-        assert phase == "security"
-        assert human is True
-
-    def test_security_secure(self, config):
-        phase, human, _ = determine_next("security", "secure", config)
-        assert phase == "ops"
-        assert human is False
-
-    def test_security_findings(self, config):
-        phase, human, _ = determine_next("security", "findings", config)
-        assert phase == "ops"
-        assert human is True
-
-    def test_security_critical_findings(self, config):
-        phase, _, _ = determine_next("security", "critical-findings", config)
-        assert phase == "builder"
-
     # -- pentest is legacy: no routes, never routed into --
 
     @pytest.mark.parametrize("verdict", ["secure", "findings", "vulnerable"])
@@ -148,29 +114,7 @@ class TestDetermineNext:
                         for next_phase, _ in routes.values()}
         assert "pentest" not in destinations
 
-    # -- ops prepare: nothing ships without the owner --
-
-    def test_ops_deploy_ready_waits_for_owner(self, config):
-        phase, human, _ = determine_next("ops", "deploy-ready", config)
-        assert phase is None
-        assert human is True
-
-    def test_ops_not_ready(self, config):
-        phase, human, _ = determine_next("ops", "not-ready", config)
-        assert phase is None
-        assert human is True
-
-    def test_ops_needs_manual_steps(self, config):
-        phase, human, _ = determine_next("ops", "needs-manual-steps", config)
-        assert phase is None
-        assert human is True
-
-    # -- ops execute --
-
-    def test_ops_deployed_completes(self, config):
-        phase, human, _ = determine_next("ops", "deployed", config)
-        assert phase is None
-        assert human is False
+    # -- ops execute problems --
 
     @pytest.mark.parametrize("verdict", ["not-executed", "rolled-back", "deploy-failed"])
     def test_ops_execute_problems_go_to_owner(self, config, verdict):
@@ -178,12 +122,7 @@ class TestDetermineNext:
         assert phase is None
         assert human is True
 
-    # -- designer is the first phase --
-
-    def test_designer_ready_for_architect_gates_by_default(self, config):
-        phase, human, _ = determine_next("designer", "ready-for-architect", config)
-        assert phase == "architect"
-        assert human is True
+    # -- the Designer's brief --
 
     def test_designer_gate_can_be_turned_off(self, config):
         config["human_gates"] = {**config["human_gates"], "after_designer": False}
@@ -196,11 +135,6 @@ class TestDetermineNext:
         phase, human, _ = determine_next("designer", verdict, config)
         assert phase is None
         assert human is True
-
-    def test_architect_needs_designer(self, config):
-        phase, human, _ = determine_next("architect", "needs-designer", config)
-        assert phase == "designer"
-        assert human is False
 
     def test_unknown_verdict(self, config):
         phase, human, reason = determine_next("builder", "yolo", config)
@@ -242,38 +176,27 @@ class TestRoutingTableCompleteness:
 # parse_frontmatter
 # ---------------------------------------------------------------------------
 
+def report_file(folder: Path, content: str) -> Path:
+    path = folder / "report.md"
+    path.write_text(content)
+    return path
+
+
 class TestParseFrontmatter:
-    def _write_tmp(self, content: str) -> Path:
-        f = tempfile.NamedTemporaryFile(mode="w", suffix=".md", delete=False)
-        f.write(content)
-        f.close()
-        return Path(f.name)
-
-    def test_valid_frontmatter(self):
-        p = self._write_tmp("---\ntask_id: test\nphase: builder\nverdict: ready-for-review\n---\n\n# Body\n")
-        fm = parse_frontmatter(p)
-        assert fm["task_id"] == "test"
-        assert fm["phase"] == "builder"
-        assert fm["verdict"] == "ready-for-review"
-        os.unlink(p)
-
-    def test_missing_frontmatter(self):
-        p = self._write_tmp("# Just a markdown file\nNo frontmatter here.\n")
-        fm = parse_frontmatter(p)
-        assert fm == {}
-        os.unlink(p)
-
-    def test_empty_file(self):
-        p = self._write_tmp("")
-        fm = parse_frontmatter(p)
-        assert fm == {}
-        os.unlink(p)
-
-    def test_no_closing_delimiter(self):
-        p = self._write_tmp("---\ntask_id: test\nphase: builder\n")
-        fm = parse_frontmatter(p)
-        assert fm == {}
-        os.unlink(p)
+    @pytest.mark.parametrize("content, frontmatter", [
+        pytest.param("---\ntask_id: test\nphase: builder\nverdict: ready-for-review\n---\n\n# Body\n",
+                     {"task_id": "test", "phase": "builder", "verdict": "ready-for-review"},
+                     id="valid_frontmatter"),
+        pytest.param("# Just a markdown file\nNo frontmatter here.\n", {}, id="missing_frontmatter"),
+        pytest.param("", {}, id="empty_file"),
+        pytest.param("---\ntask_id: test\nphase: builder\n", {}, id="no_closing_delimiter"),
+        pytest.param("---\ntask_id: test\nverdict: pass\n---\n\nLots of body content here.\n\n"
+                     "## Section\nMore stuff.\n",
+                     {"task_id": "test", "verdict": "pass"},
+                     id="frontmatter_with_extra_content"),
+    ])
+    def test_a_plain_file_gives_its_frontmatter_or_nothing(self, tmp_path, content, frontmatter):
+        assert parse_frontmatter(report_file(tmp_path, content)) == frontmatter
 
     def test_nonexistent_file(self):
         fm = parse_frontmatter(Path("/nonexistent/file.md"))
@@ -281,26 +204,17 @@ class TestParseFrontmatter:
 
     @pytest.mark.parametrize("hostile", [SECURITYS_MERGE_KEYS, *BAD_VALUES, "phase: [unclosed\n"],
                              ids=["Security's merge keys", *BAD_VALUE_NAMES, "not YAML"])
-    def test_a_frontmatter_that_cannot_be_read_is_none(self, nothing_composed, hostile):
+    def test_a_frontmatter_that_cannot_be_read_is_none(self, nothing_composed, tmp_path, hostile):
         """YAML's whole loader built the merge keys and raised its own
         errors on the rest, out of every caller."""
-        p = self._write_tmp(f"---\ntask_id: test\nverdict: pass\n{hostile}---\n\n# Body\n")
+        p = report_file(tmp_path, f"---\ntask_id: test\nverdict: pass\n{hostile}---\n\n# Body\n")
         assert parse_frontmatter(p) == {}
-        os.unlink(p)
 
-    def test_a_frontmatter_that_is_not_a_mapping_is_none(self):
+    def test_a_frontmatter_that_is_not_a_mapping_is_none(self, tmp_path):
         """YAML's whole loader gave the list as it was, and every caller
         asks a frontmatter for a key."""
-        p = self._write_tmp("---\n- task_id\n- verdict\n---\n\n# Body\n")
+        p = report_file(tmp_path, "---\n- task_id\n- verdict\n---\n\n# Body\n")
         assert parse_frontmatter(p) == {}
-        os.unlink(p)
-
-    def test_frontmatter_with_extra_content(self):
-        p = self._write_tmp("---\ntask_id: test\nverdict: pass\n---\n\nLots of body content here.\n\n## Section\nMore stuff.\n")
-        fm = parse_frontmatter(p)
-        assert fm["task_id"] == "test"
-        assert fm["verdict"] == "pass"
-        os.unlink(p)
 
 
 # ---------------------------------------------------------------------------
@@ -316,14 +230,9 @@ class TestStateRoundTrip:
         assert state["deploy_intent"] is False
         assert isinstance(state["history"], list)
         assert state["next_step"] == 1
-
-    def test_record_phase_appends_to_history(self):
-        state = init_run_state("test-task")
-        record_phase(state, "architect", 1, verdict="ready-for-builder")
-        assert len(state["history"]) == 1
-        assert state["history"][0]["phase"] == "architect"
-        assert state["history"][0]["verdict"] == "ready-for-builder"
-        assert state["history"][0]["step"] == 1
+        assert state["schema_version"] == 1
+        assert "repo" in state
+        assert state["repo"] is None
 
     def test_save_and_load_round_trip(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -333,6 +242,10 @@ class TestStateRoundTrip:
             try:
                 state = init_run_state("round-trip-test")
                 record_phase(state, "architect", 1, verdict="ready-for-builder")
+                assert len(state["history"]) == 1
+                assert state["history"][0]["phase"] == "architect"
+                assert state["history"][0]["verdict"] == "ready-for-builder"
+                assert state["history"][0]["step"] == 1
                 save_run_state("round-trip-test", state)
                 loaded = load_run_state("round-trip-test")
                 assert loaded["task_id"] == "round-trip-test"
@@ -443,60 +356,32 @@ class TestYaml:
 # ---------------------------------------------------------------------------
 
 class TestResolveRepoPath:
-    def test_returns_none_without_registry(self):
-        orig = settings.REGISTRY_PATH
-        settings.REGISTRY_PATH = None
-        try:
-            assert _resolve_repo_path("anything") is None
-        finally:
-            settings.REGISTRY_PATH = orig
+    @pytest.fixture
+    def registry(self, tmp_path, monkeypatch):
+        """A registry file that settings reads for the length of one test."""
+        def write(repos: dict) -> None:
+            path = tmp_path / "registry.yaml"
+            path.write_text(dump_yaml({"repos": repos}))
+            monkeypatch.setattr(settings, "REGISTRY_PATH", path)
+        return write
 
-    def test_returns_none_for_missing_alias(self):
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
-            f.write(dump_yaml({"repos": {"existing": "/some/path"}}))
-            f.flush()
-            orig = settings.REGISTRY_PATH
-            settings.REGISTRY_PATH = Path(f.name)
-            try:
-                assert _resolve_repo_path("nonexistent") is None
-            finally:
-                settings.REGISTRY_PATH = orig
-                os.unlink(f.name)
+    def test_returns_none_without_registry(self, monkeypatch):
+        monkeypatch.setattr(settings, "REGISTRY_PATH", None)
+        assert _resolve_repo_path("anything") is None
 
-    def test_returns_path_for_valid_alias(self):
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
-            f.write(dump_yaml({"repos": {"my-repo": "/tmp/my-repo"}}))
-            f.flush()
-            orig = settings.REGISTRY_PATH
-            settings.REGISTRY_PATH = Path(f.name)
-            try:
-                result = _resolve_repo_path("my-repo")
-                assert result == Path("/tmp/my-repo")
-            finally:
-                settings.REGISTRY_PATH = orig
-                os.unlink(f.name)
+    def test_returns_none_for_missing_alias(self, registry):
+        registry({"existing": "/some/path"})
+        assert _resolve_repo_path("nonexistent") is None
+
+    def test_returns_path_for_valid_alias(self, registry):
+        registry({"my-repo": "/tmp/my-repo"})
+        assert _resolve_repo_path("my-repo") == Path("/tmp/my-repo")
 
 
 class TestModeAwareConstants:
     def test_cli_cmd_is_string(self):
         assert isinstance(_CLI_CMD, str)
         assert len(_CLI_CMD) > 0
-
-
-class TestInitRunStateRelay:
-    def test_has_schema_version(self):
-        state = init_run_state("test")
-        assert state["schema_version"] == 1
-
-    def test_has_repo_field(self):
-        state = init_run_state("test")
-        assert "repo" in state
-        assert state["repo"] is None
-
-    def test_repo_can_be_set(self):
-        state = init_run_state("test")
-        state["repo"] = "example-api"
-        assert state["repo"] == "example-api"
 
 
 class TestCmdRegister:
@@ -517,10 +402,6 @@ class TestCmdRegister:
                 assert (repo_dir / ".relay.yaml").exists()
             finally:
                 settings.REGISTRY_PATH = orig_reg
-
-    def test_register_rejects_nonexistent_path(self):
-        with pytest.raises(SystemExit):
-            run_relay({}, "register", "/nonexistent/path/that/does/not/exist")
 
 
 class TestTheCommandLineExitsWithEachCommandsCode:

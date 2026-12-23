@@ -103,6 +103,9 @@ def test_a_concurrent_writer_never_makes_a_healthy_ledger_look_corrupt(ledger, t
     assert false_alarms == [], f"{len(false_alarms)} of {opens} opens: {false_alarms[0]}"
 
 
+# The only guard that a file that is not a ledger at all, and the stale -wal
+# and -journal beside it, are left as found and nothing is added. It must not
+# be removed.
 def test_a_corrupt_ledger_and_its_stale_side_files_are_left_untouched(tmp_path, monkeypatch):
     ledger = tmp_path / "relay.db"
     files = {ledger: b"garbage, not a real sqlite file" * 100,

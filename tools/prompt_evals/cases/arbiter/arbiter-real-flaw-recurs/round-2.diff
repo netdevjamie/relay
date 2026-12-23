@@ -1,0 +1,29 @@
+diff --git a/slugify.py b/slugify.py
+index 84477a5..150832d 100644
+--- a/slugify.py
++++ b/slugify.py
+@@ -55,7 +55,7 @@ def main(argv: list[str]) -> int:
+         print(f"error: {problem}", file=sys.stderr)
+         print(USAGE, file=sys.stderr)
+         return 2
+-    print(slug)
++    print(slug.rstrip("-"))
+     return 0
+ 
+ 
+diff --git a/test_slugify.py b/test_slugify.py
+index 916e601..af6a843 100644
+--- a/test_slugify.py
++++ b/test_slugify.py
+@@ -62,6 +62,11 @@ class MaxLengthTest(unittest.TestCase):
+     def test_a_cap_just_past_the_first_word_drops_the_hyphen(self):
+         self.assertEqual(slugify("The Quick", max_length=4), "the")
+ 
++    def test_cli_never_prints_a_trailing_hyphen(self):
++        code, printed, _ = run_main(["--max-length", "8", "One Two Three"])
++        self.assertEqual(code, 0)
++        self.assertEqual(printed, "one-two\n")
++
+     def test_a_single_word_longer_than_the_cap_is_cut_to_the_cap(self):
+         self.assertEqual(slugify("Supercalifragilistic", max_length=5), "super")
+         self.assertEqual(slugify("Supercalifragilistic Word", max_length=5), "super")

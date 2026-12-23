@@ -37,10 +37,10 @@ by a newer Relay (see "Ledger version" below).
 The one-time move from task files lives in migrate_legacy.py, which uses
 this module; this module knows nothing of it.
 
-This module imports only bounded_yaml from Relay, which is standalone. The
-caller (settings.py) calls configure() before opening the ledger, with its VALID_PHASES /
-VALID_VERDICTS / VALID_STATUSES so there is exactly one place those enums
-are defined -- this module enforces them, it does not redefine them.
+The caller (settings.py) calls configure() before opening
+the ledger, with its VALID_PHASES / VALID_VERDICTS / VALID_STATUSES so there
+is exactly one place those enums are defined -- this module enforces them,
+it does not redefine them.
 """
 
 from __future__ import annotations
@@ -63,7 +63,9 @@ try:
 except ImportError:  # pragma: no cover - settings.py already fails fast on this
     _yaml = None
 
+import audit_ledger
 import bounded_yaml
+import read_only_ledger
 
 
 # The per-task schema_version column and run.yaml key. It is not the
@@ -140,6 +142,10 @@ EVENT_SLEPT_DURING_STEP = "slept_during_step"
 EVENT_OWNER_NOTE = "owner_note"
 # A role started under --auto ran past its time limit and was stopped (agents.py).
 EVENT_TIME_LIMIT_STOP = "time_limit_stop"
+# Security was run beside the Reviewer under --auto, and what Relay then did
+# with its report (parallel_gates.py). The payload carries the steps; the
+# event's own phase and step columns are empty.
+EVENT_PARALLEL_GATE = "parallel_gate"
 # What `relay start` read of the task's size, risk and deploy (sizing.py),
 # and again for every later change: a raise from a Reviewer's or Arbiter's
 # report, or the owner's `relay resize` (record_sizing_change). Every reader
@@ -169,7 +175,11 @@ EVENT_ARBITER_RULED = "arbiter_ruled"
 EVENT_ARBITER_UNREADABLE = "arbiter_unreadable"
 # The owner accepted a step and logged its remaining findings as follow-ups
 # (`relay decide ... accept-and-log`). Read by arbiter_record.read_follow_ups.
+# Relay writes the same event, marked `by: relay`, when it routes a report
+# whose blocking verdict rests only on findings already on the base
+# (finding_origin.py); get_history reads its `routed_as` onto the step.
 EVENT_FOLLOW_UPS_LOGGED = "follow_ups_logged"
+RECORDED_BY_RELAY = "relay"
 
 # -- Written only by migrate_legacy.py, when it imports a task from files.
 EVENT_MIGRATION_OVERRIDE = "migration_override"
@@ -245,11 +255,17 @@ class LedgerUpgradeFailed(DatabaseUnavailable):
     """Backing up or upgrading the ledger failed. Nothing was changed."""
 
 
+class LedgerUpgradeHeld(DatabaseUnavailable):
+    """A pending upgrade must run before this Relay can write the ledger,
+    and something still running holds it back (set_upgrade_policy).
+    Nothing was changed."""
+
+
 class LedgerCannotBeOpened(DatabaseUnavailable):
     """The ledger passed its health check, but SQLite refused to open it for
-    use, most often because the folder it is in cannot be written: a WAL
-    ledger needs its -wal and -shm files beside it, and SQLite must create
-    them when they are missing. Nothing was changed."""
+    use. One cause is a folder this user cannot write: a WAL ledger needs
+    its -wal and -shm files beside it, and SQLite must create them when they
+    are missing. Nothing was changed."""
 
 
 # ---------------------------------------------------------------------------
@@ -295,24 +311,33 @@ def _now() -> str:
 # order inside one transaction and stamps the new version. A ledger from a
 # newer Relay is refused. Version 1 is the schema every ledger has had since
 # the first one, so stamping it changes no data. A future schema change
-# appends an Upgrade here.
+# appends an Upgrade here. While a role or an older Relay is still running
+# (settings.configure_ledger says what counts), the upgrade waits; see
+# _upgrade_if_behind.
 
 class Upgrade(NamedTuple):
     """One step that brings a ledger up to `to_version`. `apply` runs
     inside the upgrade's transaction and must use execute(), never
     executescript() (which commits). `readable_before` is True when a ledger
     that has not had this step yet still reads correctly, so a read-only
-    open may read it as it is."""
+    open may read it as it is. `writable_before` is True when this Relay
+    may also write such a ledger as it is, so a write can go on while the
+    upgrade is held back; it is False unless a step says so, so an unknown
+    step fails closed."""
     to_version: int
     apply: Callable[[sqlite3.Connection], None]
     readable_before: bool
+    writable_before: bool = False
 
 
 def _baseline(conn: sqlite3.Connection) -> None:
     """Version 1: the schema every ledger already has. Nothing to change."""
 
 
-_UPGRADES: list[Upgrade] = [Upgrade(1, _baseline, readable_before=True)]
+_UPGRADES: list[Upgrade] = [
+    Upgrade(1, _baseline, readable_before=True, writable_before=True),
+    Upgrade(2, audit_ledger.upgrade, readable_before=True),
+]
 LEDGER_VERSION = _UPGRADES[-1].to_version
 
 
@@ -358,15 +383,67 @@ def _refuse_unknown_version(conn: sqlite3.Connection, db_path: Path) -> None:
         raise _no_such_version(db_path, found)
 
 
+def _no_holders(conn: sqlite3.Connection) -> list[str]:
+    return []
+
+
+def _no_notice(found: int, latest: int, backup: Path) -> None:
+    return None
+
+
+_hold: Callable[[sqlite3.Connection], list[str]] = _no_holders
+_notice: Callable[[int, int, Path], None] = _no_notice
+
+
+def set_upgrade_policy(hold: Callable[[sqlite3.Connection], list[str]] | None = None,
+                       notice: Callable[[int, int, Path], None] | None = None) -> None:
+    """Say what may hold an upgrade back and how a finished one is
+    announced. `hold(conn)` returns one line per thing still running that
+    an upgrade must wait for; `notice(found, latest, backup)` is called
+    after an upgrade commits. They are handed in, like configure()'s
+    enums, because this module imports nothing of Relay's that knows what
+    runs. Called with no arguments it puts back the defaults: nothing
+    holds, nothing is announced."""
+    global _hold, _notice
+    _hold = hold or _no_holders
+    _notice = notice or _no_notice
+
+
+def _holders_or_why_not_known(conn: sqlite3.Connection) -> list[str]:
+    """The policy's holders. When it cannot tell, that holds too: an
+    upgrade never runs on a guess that nothing is running."""
+    try:
+        return list(_hold(conn))
+    except Exception as error:
+        return [f"Relay could not tell what is running ({error})"]
+
+
+def _held_upgrade_refused(db_path: Path, found: int, latest: int,
+                          holders: list[str]) -> LedgerUpgradeHeld:
+    return LedgerUpgradeHeld(
+        f"The ledger at {db_path} is version {found} and this Relay must upgrade it to "
+        f"{latest} before writing, but the upgrade waits for: {'; '.join(holders)}. "
+        "Nothing was changed. It runs by itself on the first command once these finish; "
+        "a step stops counting 2 hours after it was handed out."
+    )
+
+
 def _upgrade_if_behind(conn: sqlite3.Connection, db_path: Path) -> None:
     """Bring a behind ledger up to this Relay's version: take the write
     lock, read the version again (another process may have upgraded it
     while this one waited), back the file up, apply each pending step in
     order and stamp the version, all in one transaction. A current ledger
     is left alone, with no write. On any failure the transaction is rolled
-    back, the connection is closed and nothing in the ledger has changed."""
+    back, the connection is closed and nothing in the ledger has changed.
+
+    While something still running holds the upgrade back (the policy
+    set_upgrade_policy installs), the ledger is not upgraded: when every
+    pending step leaves it readable and writable as it is, the connection
+    goes on at the old version; otherwise it is closed and the write
+    refused (LedgerUpgradeHeld)."""
     latest = latest_ledger_version()
-    if ledger_version(conn) == latest:
+    found = ledger_version(conn)
+    if found == latest:
         return
     try:
         conn.execute("BEGIN IMMEDIATE")
@@ -378,9 +455,16 @@ def _upgrade_if_behind(conn: sqlite3.Connection, db_path: Path) -> None:
         if found == latest:
             conn.rollback()
             return
+        pending = _pending_upgrades(found, latest)
+        holders = _holders_or_why_not_known(conn)
+        if holders:
+            if all(step.readable_before and step.writable_before for step in pending):
+                conn.rollback()
+                return
+            raise _held_upgrade_refused(db_path, found, latest, holders)
         backup = _write_backup(db_path, found)
         try:
-            for upgrade in _pending_upgrades(found, latest):
+            for upgrade in pending:
                 upgrade.apply(conn)
             conn.execute(f"PRAGMA user_version = {int(latest)}")
             conn.commit()
@@ -395,6 +479,7 @@ def _upgrade_if_behind(conn: sqlite3.Connection, db_path: Path) -> None:
             conn.rollback()
         conn.close()
         raise
+    _notice(found, latest, backup)
 
 
 def _write_backup(db_path: Path, found: int) -> Path:
@@ -546,10 +631,9 @@ def connect(db_path: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode = WAL")
     if fresh:
         init_schema(conn)
-        conn.execute(f"PRAGMA user_version = {int(latest_ledger_version())}")
         return conn
     _upgrade_if_behind(conn, db_path)
-    init_schema(conn)
+    audit_ledger.register(conn)
     return conn
 
 
@@ -578,7 +662,13 @@ def _probe_once(db_path: Path) -> tuple[str | None, sqlite3.Error | None]:
     try:
         probe = sqlite3.connect(f"file:{db_path}?mode=ro&immutable=1", uri=True, timeout=5)
         try:
-            return probe.execute("PRAGMA integrity_check").fetchone()[0], None
+            result = probe.execute("PRAGMA integrity_check").fetchone()[0]
+            if result == "ok":
+                free_pages = probe.execute("PRAGMA freelist_count").fetchone()[0]
+                total_pages = probe.execute("PRAGMA page_count").fetchone()[0]
+                if free_pages > total_pages:
+                    return "freelist count exceeds the database page count", None
+            return result, None
         finally:
             probe.close()
     except sqlite3.Error as error:
@@ -613,9 +703,10 @@ def connect_existing(db_path: Path, *, read_only: bool = False) -> sqlite3.Conne
     what it expected.
 
     read_only=True is for the read API (relay status|list|gate-check
-    --json): the same missing/corrupt checks, then a connection SQLite
-    itself refuses to write through. It never upgrades or backs up: a
-    ledger it cannot read correctly as it is raises LedgerNeedsUpgrade.
+    --json): the same missing/corrupt checks, then a connection that never
+    writes the ledger (read_only_ledger.open_read_only says how). It never
+    upgrades or backs up: a ledger it cannot read correctly as it is raises
+    LedgerNeedsUpgrade.
 
     Either way a ledger from a newer Relay raises LedgerTooNew, untouched.
     A read-write open of a ledger that is behind backs it up and upgrades it
@@ -651,7 +742,10 @@ def connect_existing(db_path: Path, *, read_only: bool = False) -> sqlite3.Conne
         )
 
     if read_only:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30)
+        try:
+            conn = read_only_ledger.open_read_only(db_path)
+        except sqlite3.Error as error:
+            raise _cannot_be_opened(db_path, error) from error
         conn.row_factory = sqlite3.Row
         with _refused_when_sqlite_cannot_open(conn, db_path):
             _refuse_unreadable_version(conn, db_path)
@@ -668,7 +762,7 @@ def connect_existing(db_path: Path, *, read_only: bool = False) -> sqlite3.Conne
         _refuse_unknown_version(conn, db_path)
         conn.execute("PRAGMA journal_mode = WAL")
     _upgrade_if_behind(conn, db_path)
-    init_schema(conn)
+    audit_ledger.register(conn)
     return conn
 
 
@@ -681,11 +775,18 @@ def _refused_when_sqlite_cannot_open(conn: sqlite3.Connection, db_path: Path):
         yield
     except sqlite3.Error as error:
         conn.close()
-        raise LedgerCannotBeOpened(
-            f"Relay could not open the ledger at {db_path} ({error}). SQLite needs to "
-            f"make {db_path.name}-wal and {db_path.name}-shm beside it when they are "
-            f"missing, so {db_path.parent} must be writable by this user. Nothing was changed."
-        ) from error
+        raise _cannot_be_opened(db_path, error) from error
+
+
+def _cannot_be_opened(db_path: Path, error: sqlite3.Error) -> LedgerCannotBeOpened:
+    """Relay's one-line refusal. It names the folder's permissions only
+    when this user cannot write the folder, so it never points at the
+    wrong fix."""
+    message = f"Relay could not open the ledger at {db_path} ({error})."
+    if not os.access(db_path.parent, os.W_OK):
+        message += (f" SQLite needs to make {db_path.name}-wal and {db_path.name}-shm beside it "
+                    f"when they are missing, so {db_path.parent} must be writable by this user.")
+    return LedgerCannotBeOpened(f"{message} Nothing was changed.")
 
 
 def _refuse_unreadable_version(conn: sqlite3.Connection, db_path: Path) -> None:
@@ -718,9 +819,20 @@ def init_database(db_path: Path) -> sqlite3.Connection:
 
 
 def init_schema(conn: sqlite3.Connection) -> None:
-    """Idempotent. Safe to call on every connect()."""
-    conn.executescript(_SCHEMA)
-    conn.commit()
+    """Create a new ledger, including its version stamp, in one transaction."""
+    audit_ledger.register(conn)
+    with transaction(conn):
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name='tasks'").fetchone():
+            return
+        statement = ""
+        for line in _SCHEMA.splitlines(keepends=True):
+            statement += line
+            if sqlite3.complete_statement(statement):
+                conn.execute(statement)
+                statement = ""
+        for upgrade in _UPGRADES:
+            upgrade.apply(conn)
+        conn.execute(f"PRAGMA user_version = {int(latest_ledger_version())}")
 
 
 @contextmanager
@@ -887,18 +999,43 @@ def list_tasks(conn: sqlite3.Connection) -> list[dict]:
 
 def get_history(conn: sqlite3.Connection, task_id: str) -> list[dict]:
     """One history entry per step row, matching record_phase()'s shape:
-    {phase, step, timestamp, verdict?}."""
+    {phase, step, timestamp, verdict?, routed_as?}. `routed_as` is the
+    verdict Relay routed the step on when the role's own verdict rested
+    only on findings already on the base (_routed_as_by_step)."""
     rows = conn.execute(
         "SELECT step, phase, verdict, created_at FROM steps WHERE task_id = ? ORDER BY step",
         (task_id,),
     ).fetchall()
+    routed = _routed_as_by_step(conn, task_id)
     history = []
     for r in rows:
         entry = {"phase": r["phase"], "step": r["step"], "timestamp": r["created_at"]}
         if r["verdict"]:
             entry["verdict"] = r["verdict"]
+        if (r["step"], r["phase"]) in routed:
+            entry["routed_as"] = routed[(r["step"], r["phase"])]
         history.append(entry)
     return history
+
+
+def _routed_as_by_step(conn: sqlite3.Connection, task_id: str) -> dict[tuple, str]:
+    """The `routed_as` of each follow_ups_logged event Relay wrote itself,
+    by (step, phase); the first per step wins. A payload Relay cannot read
+    is passed over, so the step routes on the role's own verdict."""
+    rows = conn.execute(
+        "SELECT step, phase, payload FROM events WHERE task_id = ? AND event_type = ? ORDER BY id",
+        (task_id, EVENT_FOLLOW_UPS_LOGGED),
+    ).fetchall()
+    routed = {}
+    for row in rows:
+        try:
+            payload = json.loads(row["payload"] or "null")
+        except (ValueError, RecursionError):
+            continue
+        if (isinstance(payload, dict) and payload.get("by") == RECORDED_BY_RELAY
+                and isinstance(payload.get("routed_as"), str)):
+            routed.setdefault((row["step"], row["phase"]), payload["routed_as"])
+    return routed
 
 
 def get_retry_counts(conn: sqlite3.Connection, task_id: str) -> dict[str, int]:
@@ -1020,16 +1157,40 @@ def sync_step_verdict_from_file(conn: sqlite3.Connection, task_id: str, step: in
     if not verdict or verdict not in _valid_verdicts.get(phase, []):
         return None
     content_hash = _hash_file(path)
+    duration = _step_duration_seconds(conn, task_id, step, path)
+    payload = json.dumps({"duration_seconds": duration}) if duration is not None else None
     with transaction(conn):
-        conn.execute(
-            "UPDATE steps SET verdict=?, content_hash=? WHERE task_id=? AND step=?",
+        changed = conn.execute(
+            "UPDATE steps SET verdict=?, content_hash=? WHERE task_id=? AND step=? AND verdict IS NULL",
             (verdict, content_hash, task_id, step),
         )
+        if not changed.rowcount:
+            row = conn.execute("SELECT verdict FROM steps WHERE task_id=? AND step=?", (task_id, step)).fetchone()
+            return row[0] if row else None
+        head, actor = audit_ledger.capture(conn, task_id)
         conn.execute(
-            "INSERT INTO events (task_id, event_type, phase, step, verdict, timestamp) VALUES (?,?,?,?,?,?)",
-            (task_id, EVENT_VERDICT_RECORDED, phase, step, verdict, _now()),
+            "INSERT INTO events (task_id, event_type, phase, step, verdict, payload, timestamp, head_sha, actor) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
+            (task_id, EVENT_VERDICT_RECORDED, phase, step, verdict, payload, _now(), head, actor),
         )
     return verdict
+
+
+def _step_duration_seconds(conn: sqlite3.Connection, task_id: str, step: int,
+                           report: Path) -> int | None:
+    """Whole seconds from the step being dispatched to its report being
+    last written. None when either time cannot be read, or the report is
+    older than the step (a report written before its step was recorded)."""
+    row = conn.execute("SELECT created_at FROM steps WHERE task_id = ? AND step = ?",
+                       (task_id, step)).fetchone()
+    try:
+        started = datetime.strptime(str(row["created_at"]), "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=timezone.utc)
+        written = report.stat().st_mtime
+    except (TypeError, ValueError, OSError):
+        return None
+    seconds = int(written - started.timestamp())
+    return seconds if seconds >= 0 else None
 
 
 def report_text(path: Path) -> str | None:
@@ -1083,18 +1244,19 @@ def record_dispatch(conn: sqlite3.Connection, task_id: str, *, phase: str, step:
     _require_phase(phase)
     content_hash = _hash_file(task_dir / artifact_filename) if task_dir is not None else None
     with transaction(conn):
+        head, actor = audit_ledger.capture(conn, task_id)
         conn.execute(
             """INSERT INTO steps (task_id, step, phase, verdict, artifact_filename,
-                   content_hash, created_at) VALUES (?,?,?,NULL,?,?,?)""",
-            (task_id, step, phase, artifact_filename, content_hash, created_at),
+                   content_hash, created_at, head_sha, actor) VALUES (?,?,?,NULL,?,?,?,?,?)""",
+            (task_id, step, phase, artifact_filename, content_hash, created_at, head, actor),
         )
 
 
 def record_verdict(conn: sqlite3.Connection, task_id: str, *, step: int, phase: str,
-                   verdict: str, task_dir: Path | None = None) -> None:
+                   verdict: str, task_dir: Path | None = None) -> str | None:
     """Record a step's verdict. Writes only when it differs from the stored
     one; with task_dir, the report's hash is refreshed from the file the
-    step row names. The step must exist and be of `phase`."""
+    step row names. Return its report name only for the first verdict."""
     _require_phase(phase)
     if verdict not in _valid_verdicts.get(phase, []):
         raise InvalidTransition(f"cannot record verdict '{verdict}' for phase '{phase}'")
@@ -1104,13 +1266,18 @@ def record_verdict(conn: sqlite3.Connection, task_id: str, *, step: int, phase: 
         if row is None or row["phase"] != phase:
             raise ValueError(f"no {phase} step {step} for task {task_id}")
         if row["verdict"] == verdict:
-            return
+            return None
         content_hash = _hash_file(task_dir / row["artifact_filename"]) if task_dir is not None else None
         conn.execute(
             "UPDATE steps SET verdict=?, content_hash=COALESCE(?, content_hash) "
             "WHERE task_id=? AND step=?",
             (verdict, content_hash, task_id, step),
         )
+        head, actor = audit_ledger.capture(conn, task_id)
+        conn.execute(
+            "INSERT INTO events (task_id,event_type,phase,step,verdict,timestamp,head_sha,actor) "
+            "VALUES (?,?,?,?,?,?,?,?)", (task_id, EVENT_VERDICT_RECORDED, phase, step, verdict, _now(), head, actor))
+        return row["artifact_filename"] if row["verdict"] is None else None
 
 
 def record_retry(conn: sqlite3.Connection, task_id: str, *, phase: str) -> None:
@@ -1128,9 +1295,34 @@ def record_retry(conn: sqlite3.Connection, task_id: str, *, phase: str) -> None:
 # Approvals / worktree lifecycle -- thin event annotations, not new subsystems
 # ---------------------------------------------------------------------------
 
+def release_refusal(conn, task_id, *, required=False, identity=None):
+    """Compare a sign-off with the live checkout. Keep the first observation of a changed HEAD."""
+    with transaction(conn):
+        row = conn.execute("""SELECT t.worktree_path, a.id, a.head_sha, t.last_head_sha
+            FROM tasks t LEFT JOIN events a ON a.id=(SELECT max(id) FROM events
+            WHERE task_id=t.task_id AND event_type='approval') WHERE t.task_id=?""", (task_id,)).fetchone()
+        if row is None:
+            return f"Unknown task: {task_id}"
+        path, approval_id, approved, observed = row
+        if not required and (approval_id is None or (not path and not approved)):
+            return None
+        head, actor = identity or audit_ledger.identity(path)
+        if head and head == approved:
+            if head != observed:
+                conn.execute("UPDATE tasks SET last_head_sha=? WHERE task_id=?", (head, task_id))
+            return None
+        if head and observed != head:
+            conn.execute("UPDATE tasks SET last_head_sha=? WHERE task_id=?", (head, task_id))
+            conn.execute("INSERT INTO events(task_id,event_type,head_sha,actor,payload,timestamp) "
+                         "VALUES(?,?,?,?,?,?)", (task_id, "release_refused", head, actor,
+                         json.dumps({"approval_id": approval_id}), _now()))
+        return (f"Approval is for {approved or 'an unknown commit'}. Checkout HEAD is {head or 'unknown'}. "
+                f"Review the commit and run relay approve {task_id}.")
+
+
 def record_approval(conn: sqlite3.Connection, task_id: str, *, phase: str,
                      next_phase: str | None, method: str, note: str | None = None,
-                     stopped_phase: str | None = None) -> None:
+                     stopped_phase: str | None = None, identity=None) -> None:
     """Record that a human approved a phase transition (relay override, or
     a completed human gate). This does not grant any authority itself -- it
     is a record of an authorization decision the human already made by
@@ -1149,9 +1341,12 @@ def record_approval(conn: sqlite3.Connection, task_id: str, *, phase: str,
         details["stopped_phase"] = stopped_phase
     payload = json.dumps(details)
     with transaction(conn):
+        head, actor = identity or audit_ledger.capture(conn, task_id)
+        if identity and head:
+            conn.execute("UPDATE tasks SET last_head_sha=? WHERE task_id=?", (head, task_id))
         conn.execute(
-            "INSERT INTO events (task_id, event_type, phase, payload, timestamp) VALUES (?,?,?,?,?)",
-            (task_id, EVENT_APPROVAL, phase, payload, _now()),
+            "INSERT INTO events (task_id, event_type, phase, payload, timestamp, head_sha, actor) VALUES (?,?,?,?,?,?,?)",
+            (task_id, EVENT_APPROVAL, phase, payload, _now(), head, actor),
         )
 
 
@@ -1175,9 +1370,10 @@ def record_test_run(conn: sqlite3.Connection, task_id: str, *, phase: str, step:
     evidence the roles and the routing rely on, in place of an agent's
     account of its own test results."""
     with transaction(conn):
+        head, actor = audit_ledger.capture(conn, task_id)
         conn.execute(
-            "INSERT INTO events (task_id, event_type, phase, step, payload, timestamp) VALUES (?,?,?,?,?,?)",
-            (task_id, EVENT_TEST_RUN, phase, step, json.dumps(run), _now()),
+            "INSERT INTO events (task_id, event_type, phase, step, payload, timestamp, head_sha, actor) VALUES (?,?,?,?,?,?,?,?)",
+            (task_id, EVENT_TEST_RUN, phase, step, json.dumps(run), _now(), head, actor),
         )
 
 
@@ -1231,10 +1427,15 @@ def record_slept_during_step(conn: sqlite3.Connection, task_id: str, *, phase: s
 
 
 def record_time_limit_stop(conn: sqlite3.Connection, task_id: str, *, phase: str,
-                           step: int | None, limit_seconds: int, ran_seconds: int) -> None:
+                           step: int | None, limit_seconds: int, ran_seconds: int,
+                           limit_source: str | None = None) -> None:
     """Record that Relay stopped a role started under --auto because it ran
-    past its time limit: the limit it had and how long it ran, in seconds."""
-    payload = json.dumps({"limit_seconds": limit_seconds, "ran_seconds": ran_seconds})
+    past its time limit: the limit it had and how long it ran, in seconds,
+    and the config key the limit came from, when the caller knows it."""
+    stop = {"limit_seconds": limit_seconds, "ran_seconds": ran_seconds}
+    if limit_source:
+        stop["limit_source"] = limit_source
+    payload = json.dumps(stop)
     with transaction(conn):
         conn.execute(
             "INSERT INTO events (task_id, event_type, phase, step, payload, timestamp) VALUES (?,?,?,?,?,?)",
@@ -1283,10 +1484,21 @@ def record_arbiter_unreadable(conn: sqlite3.Connection, task_id: str, *, step: i
 
 
 def record_follow_ups(conn: sqlite3.Connection, task_id: str, *, step: int, phase: str,
-                      report: str, items: list[dict]) -> None:
+                      report: str, items: list[dict], pre_existing: list[dict] | None = None,
+                      by: str | None = None, verdict: str | None = None,
+                      routed_as: str | None = None) -> None:
     """Record the findings the owner accepted and logged as follow-ups at a
-    gate. Each item is {kind, text, severity, from}."""
-    payload = json.dumps({"report": report, "items": items})
+    gate. Each item is {kind, text, severity, from}.
+
+    With `by` (RECORDED_BY_RELAY), Relay records a report it routed on
+    findings already on the base: the role's `verdict`, the verdict it was
+    `routed_as`, and those findings under `pre_existing`, never under
+    `items`, which an older Relay reads as the owner's."""
+    record = {"report": report, "items": items}
+    if by is not None:
+        record.update({"by": by, "verdict": verdict, "routed_as": routed_as,
+                       "pre_existing": list(pre_existing or [])})
+    payload = json.dumps(record)
     with transaction(conn):
         conn.execute(
             "INSERT INTO events (task_id, event_type, phase, step, payload, timestamp) VALUES (?,?,?,?,?,?)",
@@ -1300,9 +1512,10 @@ def record_deploy_decision(conn: sqlite3.Connection, task_id: str, *, step: int 
     deploy intent, so the switch is part of the task's history."""
     payload = json.dumps({"previous": previous, "decided": decided, "source": "architect"})
     with transaction(conn):
+        head, actor = audit_ledger.capture(conn, task_id)
         conn.execute(
-            "INSERT INTO events (task_id, event_type, phase, step, payload, timestamp) VALUES (?,?,?,?,?,?)",
-            (task_id, EVENT_DEPLOY_DECIDED, "architect", step, payload, _now()),
+            "INSERT INTO events (task_id, event_type, phase, step, payload, timestamp, head_sha, actor) VALUES (?,?,?,?,?,?,?,?)",
+            (task_id, EVENT_DEPLOY_DECIDED, "architect", step, payload, _now(), head, actor),
         )
 
 
@@ -1390,16 +1603,6 @@ def open_tasks_in(conn: sqlite3.Connection, worktree_path: str) -> list[str]:
     return [row[0] for row in rows]
 
 
-def record_worktree_event(conn: sqlite3.Connection, task_id: str, *, created: bool,
-                           detail: str) -> None:
-    event_type = EVENT_WORKTREE_CREATED if created else EVENT_WORKTREE_FINALIZED
-    with transaction(conn):
-        conn.execute(
-            "INSERT INTO events (task_id, event_type, payload, timestamp) VALUES (?,?,?,?)",
-            (task_id, event_type, json.dumps({"detail": detail}), _now()),
-        )
-
-
 def get_events(conn: sqlite3.Connection, task_id: str) -> list[dict]:
     rows = conn.execute(
         "SELECT event_type, phase, step, verdict, payload, timestamp FROM events "
@@ -1476,16 +1679,6 @@ def write_projection(conn: sqlite3.Connection, task_id: str, task_dir: Path) -> 
     tmp.write_text(text)
     tmp.rename(target)
     return target
-
-
-def projection_is_stale(conn: sqlite3.Connection, task_id: str, task_dir: Path) -> bool:
-    """True if run.yaml on disk does not match what SQLite would generate.
-    Comparison is content-based (not mtime-based), so a regenerated file
-    with an identical byte stream is never flagged stale."""
-    target = task_dir / "run.yaml"
-    if not target.exists():
-        return True
-    return target.read_text() != generate_run_yaml(conn, task_id)
 
 
 # ---------------------------------------------------------------------------

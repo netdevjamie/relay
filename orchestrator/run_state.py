@@ -16,6 +16,7 @@ writes it to run.yaml.
 """
 
 import os
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -23,6 +24,7 @@ from pathlib import Path
 
 import bounded_yaml
 import db
+import report_reader
 import settings
 from printable import printable
 from settings import (
@@ -156,15 +158,16 @@ def dispatch_step(task_id: str, state: dict, phase: str, step: int, artifact_fil
 
 
 def record_verdict(task_id: str, state: dict, phase: str, step: int, verdict: str,
-                   config: dict | None = None) -> None:
+                   config: dict | None = None) -> str | None:
     """Step `step` of `phase` has finished and its verdict is read: it goes
     on that step's history entry and, under sqlite, on that step's row.
     A step with no verdict to read (an Arbiter report Relay could not read,
     sent back) records nothing in the ledger."""
     _record_verdict_in_history(state, phase, step, verdict)
     if verdict and config is not None and _sqlite_enabled(config):
-        db.record_verdict(get_db_connection(), task_id, step=step, phase=phase, verdict=verdict,
-                          task_dir=settings.TASKS_DIR / task_id)
+        return db.record_verdict(get_db_connection(), task_id, step=step, phase=phase, verdict=verdict,
+                                 task_dir=settings.TASKS_DIR / task_id)
+    return None
 
 
 def count_retry(task_id: str, state: dict, phase: str, config: dict | None = None) -> None:
@@ -239,6 +242,49 @@ def _is_agent_artifact(f: Path) -> bool:
         return False
     step = int(f.name[0:2])
     return step < 90  # 90-99 reserved for human artifacts (98=session, 99=final)
+
+
+# A report's recorded file name: two digits, then a plain name ending .md.
+_REPORT_NAME = re.compile(r"[0-9]{2}[A-Za-z0-9._-]*\.md")
+
+
+# ---------------------------------------------------------------------------
+# Reading a report file safely (board_view, finding_origin)
+# ---------------------------------------------------------------------------
+
+def read_report_file(task_dir: Path, name) -> tuple[str | None, bool]:
+    """A report's text, as (text, too_large). The name comes from the
+    ledger, which is still not trusted with the file system: it must be a
+    bare artifact file name, and the file a regular one (no link) sitting
+    directly in the task folder. Anything else reads as no report.
+
+    Bytes that are not UTF-8 are shown as replacement marks, not refused."""
+    if not isinstance(name, str) or not _REPORT_NAME.fullmatch(name):
+        return None, False
+    try:
+        if not _is_agent_artifact(task_dir / name):
+            return None, False
+    except (OSError, ValueError):
+        return None, False
+    return read_task_file(task_dir, name)
+
+
+def read_task_file(task_dir: Path, name: str) -> tuple[str | None, bool]:
+    """A file directly in the task folder, by a name already checked, as
+    (text, too_large): a regular file only, never a link, up to 1 MB."""
+    candidate = task_dir / name
+    try:
+        if candidate.is_symlink() or not candidate.is_file():
+            return None, False
+        if candidate.resolve(strict=True).parent != task_dir.resolve(strict=True):
+            return None, False
+        with open(candidate, "rb") as report_file:
+            content = report_file.read(report_reader.MAX_REPORT_BYTES + 1)
+    except (OSError, ValueError):
+        return None, False
+    if len(content) > report_reader.MAX_REPORT_BYTES:
+        return None, True
+    return content.decode("utf-8", errors="replace"), False
 
 
 def find_latest_artifact(task_id: str, config: dict | None = None) -> tuple[Path | None, dict]:
@@ -413,6 +459,16 @@ def fix_rounds(state: dict) -> int:
     first. The first build is round 0."""
     builds = sum(is_builder_step(entry) for entry in state.get("history") or [])
     return max(builds - 1, 0)
+
+
+def record_routed_as(state: dict, phase: str, step: int, routed_as: str) -> None:
+    """Mark step `step` of `phase` with the verdict Relay routed it on, in
+    memory, as db.get_history reads it from the ledger: the twin of
+    _record_verdict_in_history for a report routed on its introduced
+    findings alone (finding_origin.py)."""
+    for entry in state.get("history", []):
+        if isinstance(entry, dict) and entry.get("phase") == phase and entry.get("step") == step:
+            entry["routed_as"] = routed_as
 
 
 def _record_verdict_in_history(state: dict, phase: str, step: int, verdict: str) -> None:

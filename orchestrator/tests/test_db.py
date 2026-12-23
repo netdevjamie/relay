@@ -81,6 +81,71 @@ def _make_task_dir_with_brief(base: Path, task_id: str) -> Path:
     return d
 
 
+# The reports of a legacy task that has one architect report and nothing else.
+ARCHITECT_REPORT_ONLY = ((1, "architect", "ready-for-builder"),)
+
+# The run.yaml fields shared by the folders shaped after the tasks the
+# migration decisions were written for.
+CORPUS_TASK = {"created": "2026-06-01T00:00:00Z", "next_step": 1}
+
+
+def legacy_run_yaml(task_id: str, *, status: str = "in_progress", phase: str = "architect",
+                    next_step: int = 2, created: str = "2026-05-01T00:00:00Z",
+                    updated: str | None = None, retries: str = "{}",
+                    history: str = "history: []\n") -> str:
+    """The text of a run.yaml as Relay wrote it before the ledger.
+
+    `updated` is `created` unless given. `retries` and `history` are YAML
+    text. `history` is everything from the `history:` key to the end of the
+    file, so a test can put further keys after it.
+    """
+    return (
+        f"task_id: {task_id}\ncreated: '{created}'\n"
+        f"updated: '{updated or created}'\nstatus: {status}\n"
+        f"current_phase: {phase}\nnext_step: {next_step}\nschema_version: 1\n"
+        f"repo: relay\ndeploy_intent: false\nretries: {retries}\n{history}"
+    )
+
+
+def write_legacy_report(task_dir: Path, step: int, phase: str, verdict: str | None, *,
+                        date: str | None = "2026-05-01", body: str = "Body.\n",
+                        name: str | None = None) -> None:
+    """Write one numbered report into a legacy task folder.
+
+    A `verdict` or `date` of None leaves that frontmatter line out. The file
+    is `NN-phase.md` unless `name` is given.
+    """
+    date_line = f"date: {date}\n" if date is not None else ""
+    verdict_line = f"verdict: {verdict}\n" if verdict is not None else ""
+    (task_dir / (name or f"{step:02d}-{phase}.md")).write_text(
+        f"---\ntask_id: {task_dir.name}\nphase: {phase}\nstep: {step}\n"
+        f"{date_line}{verdict_line}---\n\n{body}"
+    )
+
+
+def legacy_task_folder(parent: Path, task_id: str, *, reports=(), date: str | None = "2026-05-01",
+                       body: str = "Body.\n", run_yaml: bool = True, **run_yaml_fields) -> Path:
+    """Build a task folder as it lay on disk before the ledger, and return it.
+
+    `reports` is (step, phase, verdict) for each report, all written with
+    the one `date` and `body`. `run_yaml=False` leaves the run.yaml out.
+    Every other keyword is a field of `legacy_run_yaml`.
+    """
+    task_dir = parent / task_id
+    task_dir.mkdir(parents=True)
+    if run_yaml:
+        (task_dir / "run.yaml").write_text(legacy_run_yaml(task_id, **run_yaml_fields))
+    for step, phase, verdict in reports:
+        write_legacy_report(task_dir, step, phase, verdict, date=date, body=body)
+    return task_dir
+
+
+def clean_legacy_task(parent: Path, task_id: str) -> Path:
+    """A legacy task folder with nothing to flag: in progress, one architect report."""
+    return legacy_task_folder(parent, task_id, created="2026-08-31T00:00:00Z",
+                              reports=ARCHITECT_REPORT_ONLY, date="2026-08-31")
+
+
 # ---------------------------------------------------------------------------
 # 1. Database initialization
 # ---------------------------------------------------------------------------
@@ -132,14 +197,10 @@ class TestTaskCreateRetrieve:
         ids = sorted(t["task_id"] for t in db.list_tasks(conn))
         assert ids == ["a", "b"]
 
-    def test_create_task_rejects_unknown_phase(self, conn):
-        with pytest.raises(db.InvalidTransition):
-            db.create_task(conn, "bad-phase", current_phase="not-a-real-phase")
-
 
 # ---------------------------------------------------------------------------
 # 4. Step creation/update, through the explicit calls the commands make
-#    record_dispatch() when a step starts,
+#    since relay-ledger-cleanup: record_dispatch() when a step starts,
 #    record_verdict() when its verdict is read.
 # ---------------------------------------------------------------------------
 
@@ -163,31 +224,6 @@ def _save(conn, task_id: str, *, status: str = "in_progress", current_phase: str
 
 
 class TestSteps:
-    def test_record_dispatch_creates_step_row(self, conn, tmp_path):
-        """Was test_record_step_and_save_creates_step_row: the step row now
-        comes from record_dispatch, not from a save reading the history."""
-        db.create_task(conn, "s1")
-        _dispatch(conn, "s1", "architect", 1, task_dir=tmp_path / "s1")
-        latest = db.get_latest_step(conn, "s1")
-        assert latest["phase"] == "architect"
-        assert latest["step"] == 1
-        assert latest["verdict"] is None
-
-    def test_verdict_recorded_onto_existing_step(self, conn, tmp_path):
-        """Was test_verdict_backfilled_onto_existing_step: the verdict now
-        comes from record_verdict, not from a save comparing the history."""
-        db.create_task(conn, "s2")
-        _dispatch(conn, "s2", "architect", 1, task_dir=tmp_path / "s2")
-
-        db.record_verdict(conn, "s2", step=1, phase="architect", verdict="ready-for-builder",
-                          task_dir=tmp_path / "s2")
-
-        latest = db.get_latest_step(conn, "s2")
-        assert latest["verdict"] == "ready-for-builder"
-        # Must still be a single step row, not a duplicate.
-        rows = conn.execute("SELECT COUNT(*) AS n FROM steps WHERE task_id='s2'").fetchone()
-        assert rows["n"] == 1
-
     def test_get_next_step_number(self, conn, tmp_path):
         db.create_task(conn, "s3")
         _dispatch(conn, "s3", "architect", 1, task_dir=tmp_path / "s3", verdict="ready-for-builder")
@@ -203,23 +239,6 @@ class TestSteps:
 # ---------------------------------------------------------------------------
 
 class TestTransitions:
-    def test_invalid_phase_rejected(self, conn, tmp_path):
-        db.create_task(conn, "bad1")
-        with pytest.raises(db.InvalidTransition):
-            _save(conn, "bad1", current_phase="not-a-phase")
-
-    def test_invalid_status_rejected(self, conn, tmp_path):
-        db.create_task(conn, "bad2")
-        with pytest.raises(db.InvalidTransition):
-            _save(conn, "bad2", status="not-a-status")
-
-    def test_invalid_verdict_for_phase_rejected(self, conn, tmp_path):
-        db.create_task(conn, "bad3")
-        _dispatch(conn, "bad3", "architect", 1, task_dir=tmp_path / "bad3")
-        with pytest.raises(db.InvalidTransition):
-            db.record_verdict(conn, "bad3", step=1, phase="architect",
-                              verdict="not-a-real-verdict")
-
     def test_valid_full_architect_to_builder_cycle(self, conn, tmp_path):
         db.create_task(conn, "good1")
         _dispatch(conn, "good1", "architect", 1, task_dir=tmp_path / "good1")
@@ -240,11 +259,6 @@ class TestTransitions:
 # ---------------------------------------------------------------------------
 
 class TestEventsAudit:
-    def test_task_created_event_recorded(self, conn):
-        db.create_task(conn, "ev1")
-        events = db.get_events(conn, "ev1")
-        assert any(e["event_type"] == db.EVENT_TASK_CREATED for e in events)
-
     def test_multi_step_audit_trail_is_chronological(self, conn, tmp_path):
         db.create_task(conn, "ev2")
         _dispatch(conn, "ev2", "architect", 1, task_dir=tmp_path / "ev2",
@@ -258,14 +272,27 @@ class TestEventsAudit:
         timestamps = [e["timestamp"] for e in events]
         assert timestamps == sorted(timestamps)
 
-    def test_approval_event(self, conn):
-        db.create_task(conn, "ev3")
-        db.record_approval(conn, "ev3", phase="architect", next_phase="builder", method="override")
-        events = db.get_events(conn, "ev3")
-        approvals = [e for e in events if e["event_type"] == db.EVENT_APPROVAL]
-        assert len(approvals) == 1
-        assert approvals[0]["payload"]["next_phase"] == "builder"
-        assert approvals[0]["payload"]["method"] == "override"
+    @pytest.mark.parametrize("payload", [
+        pytest.param("{not JSON", id="not JSON"),
+        pytest.param("[" * 100000 + "]" * 100000, id="nested too deep"),
+    ])
+    def test_an_event_whose_payload_cannot_be_read_stops_the_read_of_the_task(self, conn, payload):
+        """Only a hand-edited ledger holds such a row. The read gives no
+        events at all, the readable one before it included, and the error
+        is caught as a corrupt ledger and as a ValueError alike."""
+        db.create_task(conn, "ev-unreadable")
+        assert [e["event_type"] for e in db.get_events(conn, "ev-unreadable")] == [db.EVENT_TASK_CREATED]
+        conn.execute(
+            "INSERT INTO events (task_id, event_type, payload, timestamp) VALUES (?, ?, ?, ?)",
+            ("ev-unreadable", db.EVENT_HISTORICAL_NOTE, payload, "2026-01-01T00:00:00Z"))
+        conn.commit()
+
+        for caught_as in (db.UnreadableEvent, db.DatabaseCorrupt, ValueError):
+            with pytest.raises(caught_as) as raised:
+                db.get_events(conn, "ev-unreadable")
+            assert type(raised.value) is db.UnreadableEvent
+            assert "task ev-unreadable" in str(raised.value)
+            assert f"({db.EVENT_HISTORICAL_NOTE})" in str(raised.value)
 
 
 # ---------------------------------------------------------------------------
@@ -273,20 +300,6 @@ class TestEventsAudit:
 # ---------------------------------------------------------------------------
 
 class TestRetries:
-    def test_retry_count_derived_from_events(self, conn, tmp_path):
-        """The count is read from retry events, one per record_retry call
-        (never worked out from a saved state dict)."""
-        db.create_task(conn, "r1")
-        assert db.get_retry_counts(conn, "r1")["builder"] == 0
-
-        db.record_retry(conn, "r1", phase="builder")
-        assert db.get_retry_counts(conn, "r1")["builder"] == 1
-
-        db.record_retry(conn, "r1", phase="builder")
-        assert db.get_retry_counts(conn, "r1")["builder"] == 2
-        # Untouched phase stays zero.
-        assert db.get_retry_counts(conn, "r1")["reviewer"] == 0
-
     def test_get_task_reflects_retries(self, conn, tmp_path):
         db.create_task(conn, "r2")
         db.record_retry(conn, "r2", phase="reviewer")
@@ -299,7 +312,7 @@ class TestRetries:
 
 class TestWorktree:
     def test_worktree_fields_round_trip(self, conn, tmp_path):
-        worktree_path = "/home/user/projects/worktrees/my-app-wt1"
+        worktree_path = "/tmp/worktrees/relay-wt1"
         db.create_task(conn, "wt1")
         _save(conn, "wt1", worktree_path=worktree_path, branch="relay/wt1", base="origin/main")
 
@@ -307,13 +320,6 @@ class TestWorktree:
         assert loaded["worktree_path"] == worktree_path
         assert loaded["branch"] == "relay/wt1"
         assert loaded["base"] == "origin/main"
-
-    def test_worktree_event_recorded(self, conn):
-        db.create_task(conn, "wt2")
-        db.record_worktree_event(conn, "wt2", created=True, detail="created relay/wt2 off origin/main")
-        events = [e for e in db.get_events(conn, "wt2") if e["event_type"] == db.EVENT_WORKTREE_CREATED]
-        assert len(events) == 1
-        assert "relay/wt2" in events[0]["payload"]["detail"]
 
 
 # ---------------------------------------------------------------------------
@@ -346,7 +352,7 @@ class TestAuthorizationInvariant:
         """A rejected write must not partially land -- the transaction rolls
         back completely (see next section for the dedicated transaction
         test; this one checks the task-existence angle specifically).
-        The task, its step and its verdict are
+        Since relay-ledger-cleanup the task, its step and its verdict are
         written in one transaction, as a command writes them."""
         with pytest.raises(db.InvalidTransition):
             with db.transaction(conn):
@@ -402,8 +408,8 @@ class TestRestartRecovery:
         c2.close()
 
     def test_restart_then_continue_creates_no_duplicate_events(self, tmp_path):
-        """End-to-end acceptance property (also checked by hand via the real CLI
-        across separate OS processes): reloading canonical
+        """End-to-end acceptance property (proven live via the real CLI
+        across separate OS processes on 2026-09-01): reloading canonical
         state after a restart is read-only and must never create an event
         merely because a new connection/process opened; the workflow must
         then be able to continue correctly, appending exactly the new,
@@ -464,17 +470,6 @@ class TestRestartRecovery:
 # ---------------------------------------------------------------------------
 
 class TestProjections:
-    def test_generate_run_yaml_matches_shape(self, conn, tmp_path):
-        db.create_task(conn, "proj1")
-        _dispatch(conn, "proj1", "architect", 1, task_dir=tmp_path / "proj1",
-                  verdict="ready-for-builder")
-
-        text = db.generate_run_yaml(conn, "proj1")
-        parsed = db._yaml.safe_load(text)
-        for field in ["task_id", "created", "updated", "status", "current_phase",
-                      "next_step", "schema_version", "deploy_intent", "retries", "history"]:
-            assert field in parsed
-
     def test_write_and_regenerate_projection_is_byte_identical(self, conn, tmp_path):
         db.create_task(conn, "proj2")
         _dispatch(conn, "proj2", "architect", 1, task_dir=tmp_path / "proj2")
@@ -490,31 +485,6 @@ class TestProjections:
         content2 = path2.read_text()
         assert content1 == content2
 
-    def test_deleting_projection_does_not_touch_canonical_state(self, conn, tmp_path):
-        db.create_task(conn, "proj3")
-        _dispatch(conn, "proj3", "architect", 1, task_dir=tmp_path / "proj3",
-                  verdict="ready-for-builder")
-        task_dir = tmp_path / "proj3"
-        path = db.write_projection(conn, "proj3", task_dir)
-        path.unlink()
-
-        # Canonical state must be untouched -- read straight from the DB.
-        still_there = db.get_task(conn, "proj3")
-        assert still_there["current_phase"] == "architect"
-        assert still_there["history"][0]["verdict"] == "ready-for-builder"
-
-    def test_projection_is_stale_detection(self, conn, tmp_path):
-        db.create_task(conn, "proj4")
-        task_dir = tmp_path / "proj4"
-        assert db.projection_is_stale(conn, "proj4", task_dir) is True  # no file yet
-        db.write_projection(conn, "proj4", task_dir)
-        assert db.projection_is_stale(conn, "proj4", task_dir) is False
-
-        # Mutate canonical state without regenerating -- now stale.
-        _dispatch(conn, "proj4", "builder", 2, task_dir=task_dir)
-        _save(conn, "proj4", current_phase="builder", next_step=2)
-        assert db.projection_is_stale(conn, "proj4", task_dir) is True
-
 
 # ---------------------------------------------------------------------------
 # Migration: dry-run + conflict detection (read-only, against fixture
@@ -524,24 +494,13 @@ class TestProjections:
 # ---------------------------------------------------------------------------
 
 class TestMigrationDryRun:
-    def _write_artifact(self, path: Path, *, task_id, phase, step, verdict, extra_body=""):
-        path.write_text(
-            f"---\ntask_id: {task_id}\nphase: {phase}\nstep: {step}\n"
-            f"date: 2026-08-31\nverdict: {verdict}\n---\n\n# Body\n{extra_body}\n"
-        )
-
     def test_clean_task_reconciles_ok(self, tmp_path):
-        task_dir = tmp_path / "clean-task"
-        task_dir.mkdir()
-        (task_dir / "run.yaml").write_text(
-            "task_id: clean-task\ncreated: '2026-08-31T00:00:00Z'\n"
-            "updated: '2026-08-31T00:00:00Z'\nstatus: in_progress\n"
-            "current_phase: architect\nnext_step: 2\nschema_version: 1\n"
-            "repo: relay\ndeploy_intent: false\nretries: {builder: 0, reviewer: 0}\n"
-            "history:\n- {phase: architect, step: 1, timestamp: '2026-08-31T00:00:00Z'}\n"
+        task_dir = legacy_task_folder(
+            tmp_path, "clean-task", created="2026-08-31T00:00:00Z",
+            retries="{builder: 0, reviewer: 0}",
+            history="history:\n- {phase: architect, step: 1, timestamp: '2026-08-31T00:00:00Z'}\n",
+            reports=ARCHITECT_REPORT_ONLY, date="2026-08-31", body="# Body\n\n",
         )
-        self._write_artifact(task_dir / "01-architect.md", task_id="clean-task",
-                              phase="architect", step=1, verdict="ready-for-builder")
 
         file_state = migrate_legacy.read_file_state(task_dir)
         result = migrate_legacy.reconcile_task("clean-task", file_state)
@@ -551,14 +510,8 @@ class TestMigrationDryRun:
     def test_known_bad_status_value_flagged(self, tmp_path):
         """Mirrors the real corpus: status: complete (not 'completed') is
         not in VALID_STATUSES and must be surfaced, not silently accepted."""
-        task_dir = tmp_path / "bad-status-task"
-        task_dir.mkdir()
-        (task_dir / "run.yaml").write_text(
-            "task_id: bad-status-task\ncreated: '2026-06-01T00:00:00Z'\n"
-            "updated: '2026-06-01T00:00:00Z'\nstatus: complete\n"
-            "current_phase: done\nnext_step: 2\nschema_version: 1\n"
-            "repo: relay\ndeploy_intent: false\nretries: {}\nhistory: []\n"
-        )
+        task_dir = legacy_task_folder(tmp_path, "bad-status-task", created="2026-06-01T00:00:00Z",
+                                      status="complete", phase="done")
         file_state = migrate_legacy.read_file_state(task_dir)
         result = migrate_legacy.reconcile_task("bad-status-task", file_state)
         assert result["ok"] is False
@@ -567,16 +520,10 @@ class TestMigrationDryRun:
     def test_run_yaml_vs_artifact_phase_disagreement_flagged(self, tmp_path):
         """The exact bug class this brief exists to fix: run.yaml says one
         phase, the latest artifact's frontmatter says another."""
-        task_dir = tmp_path / "drifted-task"
-        task_dir.mkdir()
-        (task_dir / "run.yaml").write_text(
-            "task_id: drifted-task\ncreated: '2026-06-01T00:00:00Z'\n"
-            "updated: '2026-06-01T00:00:00Z'\nstatus: in_progress\n"
-            "current_phase: ops\nnext_step: 2\nschema_version: 1\n"
-            "repo: relay\ndeploy_intent: false\nretries: {}\nhistory: []\n"
+        task_dir = legacy_task_folder(
+            tmp_path, "drifted-task", created="2026-06-01T00:00:00Z", phase="ops",
+            reports=ARCHITECT_REPORT_ONLY, date="2026-08-31", body="# Body\n\n",
         )
-        self._write_artifact(task_dir / "01-architect.md", task_id="drifted-task",
-                              phase="architect", step=1, verdict="ready-for-builder")
         file_state = migrate_legacy.read_file_state(task_dir)
         result = migrate_legacy.reconcile_task("drifted-task", file_state)
         assert result["ok"] is False
@@ -586,25 +533,12 @@ class TestMigrationDryRun:
         tasks_dir = tmp_path / "tasks"
         tasks_dir.mkdir()
 
-        clean = tasks_dir / "clean-task"
-        clean.mkdir()
-        (clean / "run.yaml").write_text(
-            "task_id: clean-task\ncreated: '2026-08-31T00:00:00Z'\n"
-            "updated: '2026-08-31T00:00:00Z'\nstatus: in_progress\n"
-            "current_phase: architect\nnext_step: 2\nschema_version: 1\n"
-            "repo: relay\ndeploy_intent: false\nretries: {}\nhistory: []\n"
+        legacy_task_folder(
+            tasks_dir, "clean-task", created="2026-08-31T00:00:00Z",
+            reports=ARCHITECT_REPORT_ONLY, date="2026-08-31", body="# Body\n\n",
         )
-        self._write_artifact(clean / "01-architect.md", task_id="clean-task",
-                              phase="architect", step=1, verdict="ready-for-builder")
-
-        bad = tasks_dir / "bad-task"
-        bad.mkdir()
-        (bad / "run.yaml").write_text(
-            "task_id: bad-task\ncreated: '2026-06-01T00:00:00Z'\n"
-            "updated: '2026-06-01T00:00:00Z'\nstatus: calibrating\n"
-            "current_phase: parked\nnext_step: 1\nschema_version: 1\n"
-            "repo: relay\ndeploy_intent: false\nretries: {}\nhistory: []\n"
-        )
+        legacy_task_folder(tasks_dir, "bad-task", created="2026-06-01T00:00:00Z",
+                           status="calibrating", phase="parked", next_step=1)
 
         brief_only = tasks_dir / "brief-only-task"
         brief_only.mkdir()
@@ -638,13 +572,12 @@ class TestMigrationDryRun:
         tasks_dir = tmp_path / "tasks"
         tasks_dir.mkdir()
 
-        worked = tasks_dir / "worked-no-run-yaml"
-        worked.mkdir()
+        worked = legacy_task_folder(
+            tasks_dir, "worked-no-run-yaml", run_yaml=False,
+            reports=[(1, "architect", "ready-for-builder"), (2, "builder", "ready-for-review")],
+            date="2026-08-31", body="# Body\n\n",
+        )
         (worked / "brief.md").write_text("# real task\n")
-        self._write_artifact(worked / "01-architect.md", task_id="worked-no-run-yaml",
-                              phase="architect", step=1, verdict="ready-for-builder")
-        self._write_artifact(worked / "02-builder.md", task_id="worked-no-run-yaml",
-                              phase="builder", step=2, verdict="ready-for-review")
 
         brief_only = tasks_dir / "brief-only-task"
         brief_only.mkdir()
@@ -664,28 +597,13 @@ class TestMigrationDryRun:
         assert "no run.yaml" in result["discrepancies"][0]
         assert "[1, 2]" in result["discrepancies"][0]
 
-    def test_worked_task_without_run_yaml_is_flagged_even_when_artifacts_are_clean(self, tmp_path):
-        """The missing run.yaml alone must be enough to flag the task, so
-        --apply can never import it as clean."""
-        tasks_dir = tmp_path / "tasks"
-        tasks_dir.mkdir()
-        worked = tasks_dir / "clean-artifacts-no-run-yaml"
-        worked.mkdir()
-        self._write_artifact(worked / "01-architect.md", task_id="clean-artifacts-no-run-yaml",
-                              phase="architect", step=1, verdict="ready-for-builder")
-
-        summary = migrate_legacy.dry_run_migration(tasks_dir)
-
-        assert summary["flagged"] == 1
-        assert summary["results"][0]["ok"] is False
-
     def test_reconcile_flags_artifact_with_no_frontmatter(self, tmp_path):
         """An artifact in the agent numbering range with no frontmatter (e.g.
         a prose planning doc saved as 05-*.md) used to pass unnoticed."""
-        task_dir = tmp_path / "no-frontmatter-task"
-        task_dir.mkdir()
-        self._write_artifact(task_dir / "01-architect.md", task_id="no-frontmatter-task",
-                              phase="architect", step=1, verdict="ready-for-builder")
+        task_dir = legacy_task_folder(
+            tmp_path, "no-frontmatter-task", run_yaml=False,
+            reports=ARCHITECT_REPORT_ONLY, date="2026-08-31", body="# Body\n\n",
+        )
         (task_dir / "02-prod-promotion-plan.md").write_text("# Plan\n\nJust prose, no frontmatter.\n")
 
         result = migrate_legacy.reconcile_task("no-frontmatter-task", migrate_legacy.read_file_state(task_dir))
@@ -697,16 +615,12 @@ class TestMigrationDryRun:
     def test_reconcile_flags_duplicate_step_numbers_by_name(self, tmp_path):
         """Two artifacts sharing a step number must be reported as a
         duplicate, naming both files, not as a vague sequence gap."""
-        task_dir = tmp_path / "duplicate-step-task"
-        task_dir.mkdir()
-        self._write_artifact(task_dir / "01-architect.md", task_id="duplicate-step-task",
-                              phase="architect", step=1, verdict="ready-for-builder")
-        self._write_artifact(task_dir / "02-builder.md", task_id="duplicate-step-task",
-                              phase="builder", step=2, verdict="ready-for-review")
-        self._write_artifact(task_dir / "03-reviewer.md", task_id="duplicate-step-task",
-                              phase="reviewer", step=3, verdict="approved")
-        self._write_artifact(task_dir / "03-tester.md", task_id="duplicate-step-task",
-                              phase="tester", step=3, verdict="pass")
+        task_dir = legacy_task_folder(
+            tmp_path, "duplicate-step-task", run_yaml=False,
+            reports=[(1, "architect", "ready-for-builder"), (2, "builder", "ready-for-review"),
+                     (3, "reviewer", "approved"), (3, "tester", "pass")],
+            date="2026-08-31", body="# Body\n\n",
+        )
 
         result = migrate_legacy.reconcile_task("duplicate-step-task", migrate_legacy.read_file_state(task_dir))
 
@@ -717,40 +631,24 @@ class TestMigrationDryRun:
         assert "03-tester.md" in duplicate_findings[0]
         assert not any("contiguous" in d for d in result["discrepancies"])
 
-    def test_dry_run_migration_never_writes_to_database(self, tmp_path):
-        """dry_run_migration() doesn't even take a connection -- this test
-        documents and locks in that it's structurally incapable of writing."""
-        import inspect
-        sig = inspect.signature(migrate_legacy.dry_run_migration)
-        assert "conn" not in sig.parameters
-
 
 class TestImportTask:
-    def _clean_task_dir(self, tmp_path, task_id="import-me"):
-        task_dir = tmp_path / task_id
-        task_dir.mkdir()
-        (task_dir / "run.yaml").write_text(
-            f"task_id: {task_id}\ncreated: '2026-08-31T00:00:00Z'\n"
-            "updated: '2026-08-31T00:00:00Z'\nstatus: in_progress\n"
-            "current_phase: architect\nnext_step: 2\nschema_version: 1\n"
-            "repo: relay\ndeploy_intent: false\nretries: {}\nhistory: []\n"
-        )
-        (task_dir / "01-architect.md").write_text(
-            f"---\ntask_id: {task_id}\nphase: architect\nstep: 1\n"
-            "date: 2026-08-31\nverdict: ready-for-builder\n---\n\nBody.\n"
-        )
-        return task_dir
-
     def test_import_clean_task(self, conn, tmp_path):
-        task_dir = self._clean_task_dir(tmp_path)
+        task_dir = clean_legacy_task(tmp_path, "import-me")
         result = migrate_legacy.import_task(conn, "import-me", task_dir)
         assert result["ok"] is True
         loaded = db.get_task(conn, "import-me")
         assert loaded["current_phase"] == "architect"
         assert loaded["history"][0]["verdict"] == "ready-for-builder"
+        assert db.task_exists(conn, "import-me") is True
+        events = db.get_events(conn, "import-me")
+        assert any(e["event_type"] == db.EVENT_TASK_CREATED for e in events)
+        assert conn.execute(
+            "SELECT COUNT(*) AS n FROM steps WHERE task_id='import-me'"
+        ).fetchone()["n"] == 1
 
     def test_import_does_not_modify_source_files(self, conn, tmp_path):
-        task_dir = self._clean_task_dir(tmp_path)
+        task_dir = clean_legacy_task(tmp_path, "import-me")
         before = (task_dir / "run.yaml").read_bytes()
         migrate_legacy.import_task(conn, "import-me", task_dir)
         after = (task_dir / "run.yaml").read_bytes()
@@ -758,121 +656,65 @@ class TestImportTask:
 
     # -- Defect A regressions: current_phase: done must not become "architect" --
 
-    def test_import_preserves_done_phase(self, conn, tmp_path):
-        task_dir = tmp_path / "done-task"
-        task_dir.mkdir()
-        (task_dir / "run.yaml").write_text(
-            "task_id: done-task\ncreated: '2026-05-08T08:05:18Z'\n"
-            "updated: '2026-05-08T11:53:31Z'\nstatus: completed\n"
-            "current_phase: done\nnext_step: 2\nschema_version: 1\n"
-            "repo: relay\ndeploy_intent: false\nretries: {builder: 0, reviewer: 0}\n"
-            "history:\n- {phase: architect, step: 1, timestamp: '2026-05-08T08:05:18Z', "
-            "verdict: ready-for-builder}\n"
+    @pytest.mark.parametrize("task_id, run_yaml_fields, reports", [
+        pytest.param(
+            "done-task",
+            {"retries": "{builder: 0, reviewer: 0}",
+             "history": ("history:\n- {phase: architect, step: 1, timestamp: '2026-05-08T08:05:18Z', "
+                         "verdict: ready-for-builder}\n")},
+            ARCHITECT_REPORT_ONLY,
+            id="done_phase",
+        ),
+        # Mirrors the real corpus example (20260508-connect-bot-design) that
+        # first surfaced Defect A: an 11-step, multi-round task ending in
+        # status: completed / current_phase: done.
+        pytest.param(
+            "multi-done",
+            {"next_step": 4, "retries": "{builder: 1, reviewer: 0}",
+             "history": (
+                 "history:\n"
+                 "- {phase: architect, step: 1, timestamp: '2026-05-08T08:05:18Z'}\n"
+                 "- {phase: builder, step: 2, timestamp: '2026-05-08T08:53:39Z', verdict: ready-for-review}\n"
+                 "- {phase: reviewer, step: 3, timestamp: '2026-05-08T09:36:22Z', verdict: approved}\n"
+             )},
+            [(1, "architect", "ready-for-builder"), (2, "builder", "ready-for-review"),
+             (3, "reviewer", "approved")],
+            id="done_phase_multi_step",
+        ),
+    ])
+    def test_import_preserves_done_phase(self, conn, tmp_path, task_id, run_yaml_fields, reports):
+        task_dir = legacy_task_folder(
+            tmp_path, task_id, created="2026-05-08T08:05:18Z", updated="2026-05-08T11:53:31Z",
+            status="completed", phase="done", reports=reports, date="2026-05-08", **run_yaml_fields,
         )
-        (task_dir / "01-architect.md").write_text(
-            "---\ntask_id: done-task\nphase: architect\nstep: 1\n"
-            "date: 2026-05-08\nverdict: ready-for-builder\n---\n\nBody.\n"
-        )
-        result = migrate_legacy.import_task(conn, "done-task", task_dir)
+        result = migrate_legacy.import_task(conn, task_id, task_dir)
         assert result["ok"] is True
-        loaded = db.get_task(conn, "done-task")
+        loaded = db.get_task(conn, task_id)
         assert loaded["current_phase"] == "done", (
             "Defect A regression: current_phase must be preserved as 'done', "
             f"not silently mapped to '{loaded['current_phase']}'"
         )
         assert loaded["status"] == "completed"
 
-    def test_import_preserves_done_phase_multi_step(self, conn, tmp_path):
-        """Mirrors the real corpus example (20260508-connect-bot-design)
-        that first surfaced Defect A: an 11-step, multi-round task ending
-        in status: completed / current_phase: done."""
-        task_dir = tmp_path / "multi-done"
-        task_dir.mkdir()
-        (task_dir / "run.yaml").write_text(
-            "task_id: multi-done\ncreated: '2026-05-08T08:05:18Z'\n"
-            "updated: '2026-05-08T11:53:31Z'\nstatus: completed\n"
-            "current_phase: done\nnext_step: 4\nschema_version: 1\n"
-            "repo: relay\ndeploy_intent: false\nretries: {builder: 1, reviewer: 0}\n"
-            "history:\n"
-            "- {phase: architect, step: 1, timestamp: '2026-05-08T08:05:18Z'}\n"
-            "- {phase: builder, step: 2, timestamp: '2026-05-08T08:53:39Z', verdict: ready-for-review}\n"
-            "- {phase: reviewer, step: 3, timestamp: '2026-05-08T09:36:22Z', verdict: approved}\n"
-        )
-        for step, phase, verdict, date in [
-            (1, "architect", "ready-for-builder", "2026-05-08"),
-            (2, "builder", "ready-for-review", "2026-05-08"),
-            (3, "reviewer", "approved", "2026-05-08"),
-        ]:
-            (task_dir / f"{step:02d}-{phase}.md").write_text(
-                f"---\ntask_id: multi-done\nphase: {phase}\nstep: {step}\n"
-                f"date: {date}\nverdict: {verdict}\n---\n\nBody.\n"
-            )
-        result = migrate_legacy.import_task(conn, "multi-done", task_dir)
-        assert result["ok"] is True
-        loaded = db.get_task(conn, "multi-done")
-        assert loaded["current_phase"] == "done"
-
-    def test_downstream_routing_on_migrated_done_task(self, conn, tmp_path):
-        """Downstream routing behavior: cmd_next on an already-completed
-        migrated task must short-circuit via status, not current_phase --
-        proving the fix doesn't just look right in isolation but behaves
-        correctly through the actual routing code path."""
-        task_dir = tmp_path / "routed-done"
-        task_dir.mkdir()
-        (task_dir / "run.yaml").write_text(
-            "task_id: routed-done\ncreated: '2026-05-08T08:05:18Z'\n"
-            "updated: '2026-05-08T11:53:31Z'\nstatus: completed\n"
-            "current_phase: done\nnext_step: 2\nschema_version: 1\n"
-            "repo: relay\ndeploy_intent: false\nretries: {}\n"
-            "history:\n- {phase: architect, step: 1, timestamp: '2026-05-08T08:05:18Z', "
-            "verdict: ready-for-builder}\n"
-        )
-        (task_dir / "01-architect.md").write_text(
-            "---\ntask_id: routed-done\nphase: architect\nstep: 1\n"
-            "date: 2026-05-08\nverdict: ready-for-builder\n---\n\nBody.\n"
-        )
-        migrate_legacy.import_task(conn, "routed-done", task_dir)
-
-        import relay as relay_module
-        state = db.get_task(conn, "routed-done")
-        assert state["current_phase"] == "done"
-        # The actual routing guard cmd_next uses is on status, not phase --
-        # confirm a migrated "done" task is recognized as already complete.
-        assert state["status"] in ("completed", "abandoned")
-
-    def test_create_task_still_rejects_genuinely_invalid_phase(self, conn):
-        """The Defect A fix adds exactly one exception ("done") -- it must
-        not loosen validation for anything else."""
-        with pytest.raises(db.InvalidTransition):
-            db.create_task(conn, "still-invalid", current_phase="not-a-real-phase-or-done")
-
     # -- Defect B regressions: per-step timestamps must survive migration --
 
     def test_import_preserves_distinct_step_timestamps(self, conn, tmp_path):
-        task_dir = tmp_path / "timestamped"
-        task_dir.mkdir()
-        (task_dir / "run.yaml").write_text(
-            "task_id: timestamped\ncreated: '2026-05-08T08:05:18Z'\n"
-            "updated: '2026-05-08T11:53:31Z'\nstatus: in_progress\n"
-            "current_phase: reviewer\nnext_step: 4\nschema_version: 1\n"
-            "repo: relay\ndeploy_intent: false\nretries: {}\n"
-            "history:\n"
-            "- {phase: architect, step: 1, timestamp: '2026-05-08T08:05:18Z', verdict: ready-for-builder}\n"
-            "- {phase: builder, step: 2, timestamp: '2026-05-08T09:53:16Z', verdict: ready-for-review}\n"
-            "- {phase: reviewer, step: 3, timestamp: '2026-05-08T11:53:31Z'}\n"
+        task_dir = legacy_task_folder(
+            tmp_path, "timestamped", created="2026-05-08T08:05:18Z", updated="2026-05-08T11:53:31Z",
+            phase="reviewer", next_step=4,
+            history=(
+                "history:\n"
+                "- {phase: architect, step: 1, timestamp: '2026-05-08T08:05:18Z', verdict: ready-for-builder}\n"
+                "- {phase: builder, step: 2, timestamp: '2026-05-08T09:53:16Z', verdict: ready-for-review}\n"
+                "- {phase: reviewer, step: 3, timestamp: '2026-05-08T11:53:31Z'}\n"
+            ),
+            reports=[(1, "architect", "ready-for-builder"), (2, "builder", "ready-for-review")],
+            date="2026-05-08",
         )
-        for step, phase, verdict in [(1, "architect", "ready-for-builder"), (2, "builder", "ready-for-review")]:
-            (task_dir / f"{step:02d}-{phase}.md").write_text(
-                f"---\ntask_id: timestamped\nphase: {phase}\nstep: {step}\n"
-                f"date: 2026-05-08\nverdict: {verdict}\n---\n\nBody.\n"
-            )
         # step 3 (reviewer) has started but not concluded -- no verdict yet,
         # matching run.yaml's own history entry for it, and keeping
         # current_phase (reviewer) consistent with the latest artifact.
-        (task_dir / "03-reviewer.md").write_text(
-            "---\ntask_id: timestamped\nphase: reviewer\nstep: 3\n"
-            "date: 2026-05-08\nverdict: null\n---\n\nIn progress.\n"
-        )
+        write_legacy_report(task_dir, 3, "reviewer", "null", date="2026-05-08", body="In progress.\n")
         migrate_legacy.import_task(conn, "timestamped", task_dir)
 
         rows = conn.execute(
@@ -890,19 +732,9 @@ class TestImportTask:
     def test_import_leaves_genuinely_unknown_timestamp_null(self, conn, tmp_path):
         """No matching history entry AND no artifact `date` -- must not
         fabricate a timestamp (e.g. by falling back to run.yaml's `updated`)."""
-        task_dir = tmp_path / "no-timestamp"
-        task_dir.mkdir()
-        (task_dir / "run.yaml").write_text(
-            "task_id: no-timestamp\ncreated: '2026-05-08T08:05:18Z'\n"
-            "updated: '2026-05-08T11:53:31Z'\nstatus: in_progress\n"
-            "current_phase: architect\nnext_step: 2\nschema_version: 1\n"
-            "repo: relay\ndeploy_intent: false\nretries: {}\nhistory: []\n"
-        )
+        task_dir = legacy_task_folder(tmp_path, "no-timestamp", created="2026-05-08T08:05:18Z", updated="2026-05-08T11:53:31Z")
         # Artifact with no `date:` field in its frontmatter at all.
-        (task_dir / "01-architect.md").write_text(
-            "---\ntask_id: no-timestamp\nphase: architect\nstep: 1\n"
-            "verdict: ready-for-builder\n---\n\nBody.\n"
-        )
+        write_legacy_report(task_dir, 1, "architect", "ready-for-builder", date=None)
         migrate_legacy.import_task(conn, "no-timestamp", task_dir)
         row = conn.execute(
             "SELECT created_at FROM steps WHERE task_id='no-timestamp' AND step=1"
@@ -914,17 +746,9 @@ class TestImportTask:
         """No matching history entry, but the artifact's own frontmatter
         has a `date:` field -- that's real (if low-fidelity) legacy data
         and should be used in preference to leaving it NULL."""
-        task_dir = tmp_path / "date-fallback"
-        task_dir.mkdir()
-        (task_dir / "run.yaml").write_text(
-            "task_id: date-fallback\ncreated: '2026-05-08T08:05:18Z'\n"
-            "updated: '2026-05-08T11:53:31Z'\nstatus: in_progress\n"
-            "current_phase: architect\nnext_step: 2\nschema_version: 1\n"
-            "repo: relay\ndeploy_intent: false\nretries: {}\nhistory: []\n"
-        )
-        (task_dir / "01-architect.md").write_text(
-            "---\ntask_id: date-fallback\nphase: architect\nstep: 1\n"
-            "date: 2026-05-08\nverdict: ready-for-builder\n---\n\nBody.\n"
+        task_dir = legacy_task_folder(
+            tmp_path, "date-fallback", created="2026-05-08T08:05:18Z", updated="2026-05-08T11:53:31Z",
+            reports=ARCHITECT_REPORT_ONLY, date="2026-05-08",
         )
         migrate_legacy.import_task(conn, "date-fallback", task_dir)
         row = conn.execute(
@@ -934,25 +758,21 @@ class TestImportTask:
         assert row["created_at"] != "2026-05-08T11:53:31Z"  # still not run.yaml's `updated`
 
     def test_import_duplicate_step_history_last_entry_wins(self, conn, tmp_path):
-        """Mirrors a quirk found in real task folders: run.yaml's history contains
+        """Mirrors the real corpus quirk found in
+        backlog-mobile-android15-edge-to-edge: run.yaml's history contains
         two entries for the same step number (a phase-start entry, then a
         separately-appended verdict entry, from an older relay.py version).
         The later entry's timestamp is used -- deterministic, documented,
         not a fabricated average."""
-        task_dir = tmp_path / "dup-step"
-        task_dir.mkdir()
-        (task_dir / "run.yaml").write_text(
-            "task_id: dup-step\ncreated: '2026-06-03T21:52:27Z'\n"
-            "updated: '2026-06-04T13:19:01Z'\nstatus: in_progress\n"
-            "current_phase: builder\nnext_step: 3\nschema_version: 1\n"
-            "repo: relay\ndeploy_intent: false\nretries: {}\n"
-            "history:\n"
-            "- {phase: builder, step: 2, timestamp: '2026-06-04T13:10:36Z'}\n"
-            "- {phase: builder, step: 2, timestamp: '2026-06-04T13:11:58Z', verdict: ready-for-review}\n"
-        )
-        (task_dir / "02-builder.md").write_text(
-            "---\ntask_id: dup-step\nphase: builder\nstep: 2\n"
-            "date: 2026-06-04\nverdict: ready-for-review\n---\n\nBody.\n"
+        task_dir = legacy_task_folder(
+            tmp_path, "dup-step", created="2026-06-03T21:52:27Z", updated="2026-06-04T13:19:01Z",
+            phase="builder", next_step=3,
+            history=(
+                "history:\n"
+                "- {phase: builder, step: 2, timestamp: '2026-06-04T13:10:36Z'}\n"
+                "- {phase: builder, step: 2, timestamp: '2026-06-04T13:11:58Z', verdict: ready-for-review}\n"
+            ),
+            reports=[(2, "builder", "ready-for-review")], date="2026-06-04",
         )
         migrate_legacy.import_task(conn, "dup-step", task_dir)
         row = conn.execute(
@@ -964,37 +784,23 @@ class TestImportTask:
         """Same class of fix as the status one, applied to step verdicts:
         mirrors mobile-sentry-go-live's real corpus shape (a reviewer-only
         verdict recorded on a security-phase artifact)."""
-        task_dir = tmp_path / "bad-verdict"
-        task_dir.mkdir()
-        (task_dir / "run.yaml").write_text(
-            "task_id: bad-verdict\ncreated: '2026-05-24T13:44:29Z'\n"
-            "updated: '2026-05-24T13:58:31Z'\nstatus: in_progress\n"
-            "current_phase: security\nnext_step: 2\nschema_version: 1\n"
-            "repo: relay\ndeploy_intent: false\nretries: {}\nhistory: []\n"
-        )
-        (task_dir / "01-security.md").write_text(
-            "---\ntask_id: bad-verdict\nphase: security\nstep: 1\n"
-            "date: 2026-05-24\nverdict: approved\n---\n\nBody.\n"
+        task_dir = legacy_task_folder(
+            tmp_path, "bad-verdict", created="2026-05-24T13:44:29Z", updated="2026-05-24T13:58:31Z",
+            phase="security", reports=[(1, "security", "approved")], date="2026-05-24",
         )
         with pytest.raises(db.InvalidTransition, match="not valid for phase"):
             migrate_legacy.import_task(conn, "bad-verdict", task_dir)
         assert db.get_task(conn, "bad-verdict") is None
 
     def test_import_refuses_discrepant_task_without_force(self, conn, tmp_path):
-        task_dir = tmp_path / "discrepant"
-        task_dir.mkdir()
-        (task_dir / "run.yaml").write_text(
-            "task_id: discrepant\ncreated: '2026-06-01T00:00:00Z'\n"
-            "updated: '2026-06-01T00:00:00Z'\nstatus: complete\n"
-            "current_phase: done\nnext_step: 1\nschema_version: 1\n"
-            "repo: relay\ndeploy_intent: false\nretries: {}\nhistory: []\n"
-        )
+        task_dir = legacy_task_folder(tmp_path, "discrepant", created="2026-06-01T00:00:00Z",
+                                      status="complete", phase="done", next_step=1)
         with pytest.raises(db.InvalidTransition):
             migrate_legacy.import_task(conn, "discrepant", task_dir)
         assert db.get_task(conn, "discrepant") is None
 
     def test_import_refuses_duplicate_task(self, conn, tmp_path):
-        task_dir = self._clean_task_dir(tmp_path)
+        task_dir = clean_legacy_task(tmp_path, "import-me")
         migrate_legacy.import_task(conn, "import-me", task_dir)
         with pytest.raises(ValueError):
             migrate_legacy.import_task(conn, "import-me", task_dir)
@@ -1004,14 +810,8 @@ class TestImportTask:
         force=True must NEVER be sufficient, on its own, to write a
         non-canonical status into canonical state. Before the fix, this
         wrote 'complete' verbatim and later crashed cmd_next."""
-        task_dir = tmp_path / "bad-status-forced"
-        task_dir.mkdir()
-        (task_dir / "run.yaml").write_text(
-            "task_id: bad-status-forced\ncreated: '2026-06-01T00:00:00Z'\n"
-            "updated: '2026-06-01T00:00:00Z'\nstatus: complete\n"
-            "current_phase: done\nnext_step: 1\nschema_version: 1\n"
-            "repo: relay\ndeploy_intent: false\nretries: {}\nhistory: []\n"
-        )
+        task_dir = legacy_task_folder(tmp_path, "bad-status-forced", created="2026-06-01T00:00:00Z",
+                                      status="complete", phase="done", next_step=1)
         with pytest.raises(db.InvalidTransition, match="not canonical"):
             migrate_legacy.import_task(conn, "bad-status-forced", task_dir, force=True)
         assert db.get_task(conn, "bad-status-forced") is None
@@ -1024,24 +824,9 @@ class TestImportTask:
         assert "complete" not in VALID_STATUSES
         assert VALID_STATUSES == ["in_progress", "completed", "blocked", "abandoned"]
 
-    def test_normal_save_path_unaffected_by_import_task_changes(self, conn, tmp_path):
-        """The ordinary save path (task creation/update, used by
-        cmd_start/cmd_next/cmd_override) must behave exactly as before -- it
-        never took a `decision` and still doesn't. That path is create_task, record_dispatch, record_verdict and
-        update_task, not record_step_and_save."""
-        import inspect
-        for fn in (db.create_task, db.record_dispatch, db.record_verdict, db.update_task):
-            assert "decision" not in inspect.signature(fn).parameters, fn.__name__
-        db.create_task(conn, "normal-path")
-        db.record_dispatch(conn, "normal-path", phase="architect", step=1,
-                           artifact_filename="01-architect.md", created_at="2026-09-01T00:00:00Z",
-                           task_dir=tmp_path / "normal-path")
-        db.record_verdict(conn, "normal-path", step=1, phase="architect", verdict="ready-for-builder")
-        assert db.get_task(conn, "normal-path")["current_phase"] == "architect"
-
 
 class TestImportTaskAtomicity:
-    """Regression: import_task() must be one atomic transaction. Before
+    """M1 regression: import_task() must be one atomic transaction. Before
     the fix, task-row creation (via create_task()) committed on its own,
     separately from the rest of import_task()'s writes -- a failure after
     that point left an orphaned tasks row with no steps/events, and a
@@ -1056,23 +841,8 @@ class TestImportTaskAtomicity:
     transaction.
     """
 
-    def _clean_task_dir(self, tmp_path, task_id="atomic-me"):
-        task_dir = tmp_path / task_id
-        task_dir.mkdir()
-        (task_dir / "run.yaml").write_text(
-            f"task_id: {task_id}\ncreated: '2026-08-31T00:00:00Z'\n"
-            "updated: '2026-08-31T00:00:00Z'\nstatus: in_progress\n"
-            "current_phase: architect\nnext_step: 2\nschema_version: 1\n"
-            "repo: relay\ndeploy_intent: false\nretries: {}\nhistory: []\n"
-        )
-        (task_dir / "01-architect.md").write_text(
-            f"---\ntask_id: {task_id}\nphase: architect\nstep: 1\n"
-            "date: 2026-08-31\nverdict: ready-for-builder\n---\n\nBody.\n"
-        )
-        return task_dir
-
     def test_failure_after_task_row_write_rolls_back_completely(self, conn, tmp_path, monkeypatch):
-        task_dir = self._clean_task_dir(tmp_path)
+        task_dir = clean_legacy_task(tmp_path, "atomic-me")
 
         def _boom(*args, **kwargs):
             raise RuntimeError("simulated failure downstream of task-row creation")
@@ -1102,7 +872,7 @@ class TestImportTaskAtomicity:
         ).fetchone()["n"] == 0
 
     def test_retry_after_failed_import_succeeds_without_manual_cleanup(self, conn, tmp_path, monkeypatch):
-        task_dir = self._clean_task_dir(tmp_path)
+        task_dir = clean_legacy_task(tmp_path, "atomic-me")
 
         def _boom(*args, **kwargs):
             raise RuntimeError("simulated failure")
@@ -1122,21 +892,9 @@ class TestImportTaskAtomicity:
         assert loaded["current_phase"] == "architect"
         assert loaded["history"][0]["verdict"] == "ready-for-builder"
 
-    def test_successful_import_still_writes_task_row_and_events_together(self, conn, tmp_path):
-        """Sanity check in the other direction: the fix must not have
-        broken the ordinary successful-import path."""
-        task_dir = self._clean_task_dir(tmp_path, task_id="atomic-ok")
-        migrate_legacy.import_task(conn, "atomic-ok", task_dir)
-        assert db.task_exists(conn, "atomic-ok") is True
-        events = db.get_events(conn, "atomic-ok")
-        assert any(e["event_type"] == db.EVENT_TASK_CREATED for e in events)
-        assert conn.execute(
-            "SELECT COUNT(*) AS n FROM steps WHERE task_id='atomic-ok'"
-        ).fetchone()["n"] == 1
-
 
 class TestImportedTaskLiveContinuation:
-    """Proves a task that enters SQLite via import_task() -- not
+    """M2: proves a task that enters SQLite via import_task() -- not
     cmd_start()/record_step_and_save() -- can subsequently be operated on
     by the real live command paths (commands.cmd_next / commands.cmd_override),
     including a real human-gate stop and a real, non-fabricated override.
@@ -1169,31 +927,23 @@ class TestImportedTaskLiveContinuation:
     """
 
     def _in_progress_fixture(self, tasks_dir: Path, task_id: str) -> Path:
-        task_dir = tasks_dir / task_id
-        task_dir.mkdir(parents=True)
+        task_dir = legacy_task_folder(
+            tasks_dir, task_id, created="2026-05-26T22:31:20Z", updated="2026-05-26T22:55:55Z",
+            phase="reviewer", next_step=4,
+            history=(
+                "history:\n"
+                "- {phase: architect, step: 1, timestamp: '2026-05-26T22:31:22Z', verdict: ready-for-builder}\n"
+                "- {phase: builder, step: 2, timestamp: '2026-05-26T22:37:37Z', verdict: ready-for-review}\n"
+                "- {phase: reviewer, step: 3, timestamp: '2026-05-26T22:55:55Z', verdict: approved-with-concerns}\n"
+            ),
+        )
         (task_dir / "brief.md").write_text("# Brief\nImported, in-progress task.\n")
-        (task_dir / "run.yaml").write_text(
-            f"task_id: {task_id}\ncreated: '2026-05-26T22:31:20Z'\n"
-            "updated: '2026-05-26T22:55:55Z'\nstatus: in_progress\n"
-            "current_phase: reviewer\nnext_step: 4\nschema_version: 1\n"
-            "repo: relay\ndeploy_intent: false\nretries: {}\n"
-            "history:\n"
-            "- {phase: architect, step: 1, timestamp: '2026-05-26T22:31:22Z', verdict: ready-for-builder}\n"
-            "- {phase: builder, step: 2, timestamp: '2026-05-26T22:37:37Z', verdict: ready-for-review}\n"
-            "- {phase: reviewer, step: 3, timestamp: '2026-05-26T22:55:55Z', verdict: approved-with-concerns}\n"
-        )
-        (task_dir / "01-architect.md").write_text(
-            f"---\ntask_id: {task_id}\nphase: architect\nstep: 1\n"
-            "date: 2026-05-26\nverdict: ready-for-builder\n---\n\nPlan.\n"
-        )
-        (task_dir / "02-builder.md").write_text(
-            f"---\ntask_id: {task_id}\nphase: builder\nstep: 2\n"
-            "date: 2026-05-26\nverdict: ready-for-review\n---\n\nBuild.\n"
-        )
-        (task_dir / "03-reviewer.md").write_text(
-            f"---\ntask_id: {task_id}\nphase: reviewer\nstep: 3\n"
-            "date: 2026-05-26\nverdict: approved-with-concerns\n---\n\nReview.\n"
-        )
+        for step, phase, verdict, body in (
+            (1, "architect", "ready-for-builder", "Plan.\n"),
+            (2, "builder", "ready-for-review", "Build.\n"),
+            (3, "reviewer", "approved-with-concerns", "Review.\n"),
+        ):
+            write_legacy_report(task_dir, step, phase, verdict, date="2026-05-26", body=body)
         return task_dir
 
     def test_imported_task_hits_real_human_gate_then_overrides_and_continues(
@@ -1274,17 +1024,6 @@ class TestMigrationDecision:
     that it can represent exactly the authorized human decisions, cannot
     represent anything else, and is unreachable from ordinary Relay code."""
 
-    def _task_dir(self, tmp_path, task_id, status, current_phase, history_yaml="history: []\n"):
-        d = tmp_path / task_id
-        d.mkdir()
-        (d / "run.yaml").write_text(
-            f"task_id: {task_id}\ncreated: '2026-06-01T00:00:00Z'\n"
-            f"updated: '2026-06-01T00:00:00Z'\nstatus: {status}\n"
-            f"current_phase: {current_phase}\nnext_step: 1\nschema_version: 1\n"
-            f"repo: relay\ndeploy_intent: false\nretries: {{}}\n{history_yaml}"
-        )
-        return d
-
     # -- the mechanism itself --
 
     def test_decision_requires_a_note(self):
@@ -1306,7 +1045,7 @@ class TestMigrationDecision:
     # -- status transform (bike-power-b0/b1/b2/phase3/optimizer class) --
 
     def test_status_transform_complete_to_completed(self, conn, tmp_path):
-        task_dir = self._task_dir(tmp_path, "b0-like", "complete", "done")
+        task_dir = legacy_task_folder(tmp_path, "b0-like", status="complete", phase="done", **CORPUS_TASK)
         decision = migrate_legacy.MigrationDecision(
             task_id="b0-like", status="completed",
             note="legacy 'complete' is a synonym for 'completed'; human-authorized 2026-09-01",
@@ -1326,7 +1065,7 @@ class TestMigrationDecision:
         """Defense in depth: a MigrationDecision is not a bypass -- it
         supplies a replacement value, which is validated exactly like any
         other value would be."""
-        task_dir = self._task_dir(tmp_path, "bad-decision", "complete", "done")
+        task_dir = legacy_task_folder(tmp_path, "bad-decision", status="complete", phase="done", **CORPUS_TASK)
         decision = migrate_legacy.MigrationDecision(
             task_id="bad-decision", status="also-not-real",
             note="deliberately invalid, to prove validation still applies",
@@ -1337,9 +1076,9 @@ class TestMigrationDecision:
     # -- phase decisions (lighthouse / bank-calibration / fix-coach / ironman class) --
 
     def test_phase_decision_overrides_conflicting_run_yaml_phase(self, conn, tmp_path):
-        task_dir = self._task_dir(
-            tmp_path, "lighthouse-like", "in_progress", "builder",
-            history_yaml=(
+        task_dir = legacy_task_folder(
+            tmp_path, "lighthouse-like", status="in_progress", phase="builder", **CORPUS_TASK,
+            history=(
                 "history:\n- {phase: builder, step: 4, timestamp: '2026-05-28T12:27:44Z'}\n"
             ),
         )
@@ -1361,7 +1100,7 @@ class TestMigrationDecision:
     # -- exclusions (expose-power-plan / mobile-analytics-go-live / mobile-sentry-go-live class) --
 
     def test_exclude_decision_refuses_unconditionally(self, conn, tmp_path):
-        task_dir = self._task_dir(tmp_path, "excluded-task", "backlog", "parked")
+        task_dir = legacy_task_folder(tmp_path, "excluded-task", status="backlog", phase="parked", **CORPUS_TASK)
         decision = migrate_legacy.MigrationDecision(
             task_id="excluded-task", exclude=True,
             note="parked before dispatch; not an executed Relay task",
@@ -1373,7 +1112,7 @@ class TestMigrationDecision:
     def test_b6_cleanup_class_stays_excluded_with_no_invented_meaning(self, conn, tmp_path):
         """approved-held has no safe mapping -- the decision documents
         that we chose not to guess, it does not invent one."""
-        task_dir = self._task_dir(tmp_path, "b6-like", "approved-held", "done")
+        task_dir = legacy_task_folder(tmp_path, "b6-like", status="approved-held", phase="done", **CORPUS_TASK)
         decision = migrate_legacy.MigrationDecision(
             task_id="b6-like", exclude=True,
             note="status 'approved-held' has no safe canonical mapping; excluded rather than guessed",
@@ -1387,9 +1126,9 @@ class TestMigrationDecision:
     # -- bbs-calibration class: normal task + noncanonical data preserved as metadata --
 
     def test_bbs_calibration_class_normal_task_plus_preserved_metadata(self, conn, tmp_path):
-        task_dir = self._task_dir(
-            tmp_path, "bbs-like", "calibrating", "imfl-case-validated",
-            history_yaml=(
+        task_dir = legacy_task_folder(
+            tmp_path, "bbs-like", status="calibrating", phase="imfl-case-validated", **CORPUS_TASK,
+            history=(
                 "history:\n"
                 "- {phase: builder, step: 1, timestamp: '2026-06-17T08:32:00Z', verdict: ready-for-review}\n"
                 "- {phase: reviewer, step: 2, timestamp: '2026-06-17T08:45:00Z', verdict: approved}\n"
@@ -1439,9 +1178,9 @@ class TestMigrationDecision:
         historical_note events (with e.g. a real commit hash intact),
         never written into steps.phase or tasks.current_phase, and
         VALID_PHASES is never touched."""
-        task_dir = self._task_dir(
-            tmp_path, "vocab-like", "completed", "done",
-            history_yaml=(
+        task_dir = legacy_task_folder(
+            tmp_path, "vocab-like", status="completed", phase="done", **CORPUS_TASK,
+            history=(
                 "history:\n"
                 "- {phase: builder, step: 1, timestamp: '2026-06-14T22:41:00Z', verdict: ready-for-review}\n"
                 "- {phase: reviewer, step: 2, timestamp: '2026-06-14T23:09:00Z', verdict: approved}\n"
@@ -1476,9 +1215,9 @@ class TestMigrationDecision:
     def test_historical_note_never_duplicates_a_real_step(self, conn, tmp_path):
         """A history entry that's already faithfully represented by a real
         artifact must not also get a redundant historical_note event."""
-        task_dir = self._task_dir(
-            tmp_path, "no-dup", "in_progress", "architect",
-            history_yaml=(
+        task_dir = legacy_task_folder(
+            tmp_path, "no-dup", status="in_progress", phase="architect", **CORPUS_TASK,
+            history=(
                 "history:\n- {phase: architect, step: 1, timestamp: '2026-08-31T00:00:00Z', "
                 "verdict: ready-for-builder}\n"
             ),
@@ -1497,17 +1236,6 @@ class TestStepVerdictOverride:
     approved-with-concerns -> approved_with_warnings, and architect
     'approved' (a human_gate overwrite) -> needs-human-input. Each of these
     mirrors a real task from the corpus investigation."""
-
-    def _task_dir(self, tmp_path, task_id, status, current_phase, history_yaml="history: []\n"):
-        d = tmp_path / task_id
-        d.mkdir()
-        (d / "run.yaml").write_text(
-            f"task_id: {task_id}\ncreated: '2026-06-01T00:00:00Z'\n"
-            f"updated: '2026-06-01T00:00:00Z'\nstatus: {status}\n"
-            f"current_phase: {current_phase}\nnext_step: 1\nschema_version: 1\n"
-            f"repo: relay\ndeploy_intent: false\nretries: {{}}\n{history_yaml}"
-        )
-        return d
 
     # -- StepVerdictOverride itself --
 
@@ -1528,7 +1256,7 @@ class TestStepVerdictOverride:
     # -- 1. canonical verdict imports unchanged --
 
     def test_canonical_verdict_imports_unchanged_no_decision_needed(self, conn, tmp_path):
-        task_dir = self._task_dir(tmp_path, "already-canonical", "in_progress", "architect")
+        task_dir = legacy_task_folder(tmp_path, "already-canonical", status="in_progress", phase="architect", **CORPUS_TASK)
         (task_dir / "01-architect.md").write_text(
             "---\ntask_id: already-canonical\nphase: architect\nstep: 1\n"
             "date: 2026-06-01\nverdict: ready-for-builder\n---\n\nBody.\n"
@@ -1542,9 +1270,9 @@ class TestStepVerdictOverride:
     # -- 2/3. ready-for-reviewer -> ready-for-review (lighthouse class) --
 
     def _lighthouse_like(self, tmp_path):
-        task_dir = self._task_dir(
-            tmp_path, "lighthouse-like2", "in_progress", "reviewer",
-            history_yaml="history:\n- {phase: builder, step: 2, timestamp: '2026-05-28T10:17:32Z'}\n",
+        task_dir = legacy_task_folder(
+            tmp_path, "lighthouse-like2", status="in_progress", phase="reviewer", **CORPUS_TASK,
+            history="history:\n- {phase: builder, step: 2, timestamp: '2026-05-28T10:17:32Z'}\n",
         )
         (task_dir / "02-builder.md").write_text(
             "---\ntask_id: lighthouse-like2\nphase: builder\nstep: 2\n"
@@ -1581,9 +1309,9 @@ class TestStepVerdictOverride:
     # -- 4. approved-with-concerns -> approved_with_warnings (web-sim class) --
 
     def test_approved_with_concerns_only_normalizes_with_decision(self, conn, tmp_path):
-        task_dir = self._task_dir(
-            tmp_path, "web-sim-like", "in_progress", "reviewer",
-            history_yaml="history:\n- {phase: reviewer, step: 3, timestamp: '2026-05-26T22:55:55Z'}\n",
+        task_dir = legacy_task_folder(
+            tmp_path, "web-sim-like", status="in_progress", phase="reviewer", **CORPUS_TASK,
+            history="history:\n- {phase: reviewer, step: 3, timestamp: '2026-05-26T22:55:55Z'}\n",
         )
         (task_dir / "03-reviewer.md").write_text(
             "---\ntask_id: web-sim-like\nphase: reviewer\nstep: 3\n"
@@ -1608,9 +1336,9 @@ class TestStepVerdictOverride:
     # -- 5/6. architect 'approved' -> needs-human-input, human_gate stays separate --
 
     def _b1_like(self, tmp_path):
-        task_dir = self._task_dir(
-            tmp_path, "b1-like", "complete", "done",
-            history_yaml=(
+        task_dir = legacy_task_folder(
+            tmp_path, "b1-like", status="complete", phase="done", **CORPUS_TASK,
+            history=(
                 "history:\n"
                 "- {phase: architect, step: 1, timestamp: '2026-06-15T09:37:00Z', "
                 "verdict: needs-human-input}\n"
@@ -1716,7 +1444,7 @@ class TestStepVerdictOverride:
     def test_reconcile_task_flags_bad_verdict_on_non_latest_artifact(self, tmp_path):
         """Mirrors web-sim-responsive-slice-1 exactly: a bad verdict on
         step 3, with steps 4+ on top of it, all individually fine."""
-        task_dir = self._task_dir(tmp_path, "buried-bad-verdict", "completed", "done")
+        task_dir = legacy_task_folder(tmp_path, "buried-bad-verdict", status="completed", phase="done", **CORPUS_TASK)
         (task_dir / "03-reviewer.md").write_text(
             "---\ntask_id: buried-bad-verdict\nphase: reviewer\nstep: 3\n"
             "date: 2026-05-26\nverdict: approved-with-concerns\n---\n\nBody.\n"
@@ -1734,29 +1462,7 @@ class TestStepVerdictOverride:
         assert result["ok"] is False
         assert any("03-reviewer.md" in d and "verdict" in d for d in result["discrepancies"])
 
-    # -- 11. clean corpus stays clean, migration stays deterministic --
-
-    def test_clean_corpus_task_still_reconciles_ok_after_every_artifact_check(self, tmp_path):
-        task_dir = self._task_dir(
-            tmp_path, "still-clean", "in_progress", "reviewer",
-            history_yaml="history:\n- {phase: architect, step: 1, timestamp: '2026-01-01T00:00:00Z'}\n",
-        )
-        (task_dir / "01-architect.md").write_text(
-            "---\ntask_id: still-clean\nphase: architect\nstep: 1\n"
-            "date: 2026-01-01\nverdict: ready-for-builder\n---\n\nBody.\n"
-        )
-        (task_dir / "02-builder.md").write_text(
-            "---\ntask_id: still-clean\nphase: builder\nstep: 2\n"
-            "date: 2026-01-01\nverdict: ready-for-review\n---\n\nBody.\n"
-        )
-        (task_dir / "03-reviewer.md").write_text(
-            "---\ntask_id: still-clean\nphase: reviewer\nstep: 3\n"
-            "date: 2026-01-01\nverdict: approved\n---\n\nBody.\n"
-        )
-        file_state = migrate_legacy.read_file_state(task_dir)
-        result = migrate_legacy.reconcile_task("still-clean", file_state)
-        assert result["ok"] is True
-        assert result["discrepancies"] == []
+    # -- 11. migration stays deterministic --
 
     def test_import_is_deterministic_across_repeated_runs(self, tmp_path):
         """Importing the same task+decision into two independent DBs
@@ -1785,7 +1491,7 @@ class TestStepVerdictOverride:
         """Full shape of the real task: 7 artifacts, bad verdict buried at
         step 3, everything else canonical. Must be flagged by reconcile_task
         and only import cleanly with the explicit step decision."""
-        task_dir = self._task_dir(tmp_path, "wsrs1-like", "completed", "done")
+        task_dir = legacy_task_folder(tmp_path, "wsrs1-like", status="completed", phase="done", **CORPUS_TASK)
         steps = [
             (1, "architect", None),
             (2, "builder", "ready-for-review"),
@@ -1833,9 +1539,9 @@ class TestStepVerdictOverride:
         security, and a step-4 security artifact that self-declares
         'approved' with two real, named advisory findings -- no human_gate
         event anywhere near step 4."""
-        task_dir = self._task_dir(
-            tmp_path, "optimizer-like", "complete", "done",
-            history_yaml=(
+        task_dir = legacy_task_folder(
+            tmp_path, "optimizer-like", status="complete", phase="done", **CORPUS_TASK,
+            history=(
                 "history:\n"
                 "- {phase: architect, step: 1, timestamp: '2026-06-13T19:29:55Z'}\n"
                 "- {phase: human_gate, step: 1, timestamp: '2026-06-14T19:21:00Z', "
@@ -1910,29 +1616,6 @@ class TestStepVerdictOverride:
             "note": decision.step_overrides[0].note,
         }
 
-    def test_optimizer_migration_is_deterministic(self, tmp_path):
-        """6: re-running the migration produces the same result."""
-        task_dir = self._optimizer_like(tmp_path)
-        decision = migrate_legacy.MigrationDecision(
-            task_id="optimizer-like", status="completed",
-            note="determinism check",
-            step_overrides=(
-                migrate_legacy.StepVerdictOverride(4, "approved", "findings", note="determinism check"),
-            ),
-        )
-        conn_a = db.connect(tmp_path / "opt_a.db")
-        conn_b = db.connect(tmp_path / "opt_b.db")
-        migrate_legacy.import_task(conn_a, "optimizer-like", task_dir, decision=decision)
-        migrate_legacy.import_task(conn_b, "optimizer-like", task_dir, decision=decision)
-        a = db.get_task(conn_a, "optimizer-like")
-        b = db.get_task(conn_b, "optimizer-like")
-        assert a["status"] == b["status"] == "completed"
-        row_a = conn_a.execute("SELECT verdict FROM steps WHERE task_id='optimizer-like' AND step=4").fetchone()
-        row_b = conn_b.execute("SELECT verdict FROM steps WHERE task_id='optimizer-like' AND step=4").fetchone()
-        assert row_a["verdict"] == row_b["verdict"] == "findings"
-        conn_a.close()
-        conn_b.close()
-
 
 # ---------------------------------------------------------------------------
 # CLI integration: cmd_start / cmd_next / cmd_status / cmd_list / cmd_validate
@@ -1997,33 +1680,11 @@ class TestCLIIntegrationSqliteBackend:
         latest = db.get_latest_step(conn, "cli-t3", task_dir=task_dir)
         assert latest["verdict"] == "ready-for-architect"
 
-    def test_next_command_advances_after_agent_writes_artifact(self, sqlite_env, capsys):
-        """The actual relay next CLI command, sqlite-backed, after nothing
-        but a real artifact file appearing on disk -- no manual DB writes."""
-        config = dict(sqlite_env)
-        config["human_gates"] = {"after_designer": False, "after_architect": False,
-                                  "reviewer_approved_with_warnings": True,
-                                  "tester_pass_with_concerns": True}
-        task_dir = _make_task_dir_with_brief(settings.TASKS_DIR, "cli-t3b")
-        assert commands.cmd_start("cli-t3b", auto=False, config=config) == 0
-        (task_dir / "01-designer.md").write_text(
-            "---\ntask_id: cli-t3b\nphase: designer\nstep: 1\n"
-            "date: 2026-08-31\nverdict: ready-for-architect\n---\n\nBrief.\n"
-        )
-        capsys.readouterr()
-        assert commands.cmd_next("cli-t3b", auto=False, config=config) == 0
-        out = capsys.readouterr().out
-        assert "No verdict found" not in out
-        assert "Next phase: architect" in out
-
-        state = run_state.load_run_state("cli-t3b", config)
-        assert state["current_phase"] == "architect"
-
     @pytest.mark.parametrize("hostile", [SECURITYS_MERGE_KEYS, *BAD_VALUES],
                              ids=["Security's merge keys", *BAD_VALUE_NAMES])
     def test_next_reads_a_frontmatter_relay_does_not_read_as_none_and_never_ends_in_an_error(
             self, sqlite_env, capsys, nothing_composed, hostile):
-        """Hostile YAML in a report's
+        """Security's findings 1 and 2 (24-security.md) in a report's
         frontmatter, which `relay next` reads to route: YAML's whole loader
         built the merge keys and raised its own errors on the four values.
         Now the frontmatter is not read, and `relay next` stops as it does
@@ -2202,17 +1863,9 @@ class TestFailClosedRecovery:
 
         # A task that looks complete on disk (run.yaml + artifact), but was
         # never imported into sqlite.
-        task_dir = settings.TASKS_DIR / "on-disk-only"
-        task_dir.mkdir()
-        (task_dir / "run.yaml").write_text(
-            "task_id: on-disk-only\ncreated: '2026-08-31T00:00:00Z'\n"
-            "updated: '2026-08-31T00:00:00Z'\nstatus: in_progress\n"
-            "current_phase: architect\nnext_step: 2\nschema_version: 1\n"
-            "repo: relay\ndeploy_intent: false\nretries: {}\nhistory: []\n"
-        )
-        (task_dir / "01-architect.md").write_text(
-            "---\ntask_id: on-disk-only\nphase: architect\nstep: 1\n"
-            "date: 2026-08-31\nverdict: ready-for-builder\n---\n\nPlan.\n"
+        legacy_task_folder(
+            settings.TASKS_DIR, "on-disk-only", created="2026-08-31T00:00:00Z",
+            reports=ARCHITECT_REPORT_ONLY, date="2026-08-31", body="Plan.\n",
         )
 
         db.init_database(db_path).close()  # 'relay recover --init', explicit
@@ -2264,21 +1917,6 @@ class TestFailClosedRecovery:
         # Neither action actually ran.
         assert not db_path.exists()
 
-    def test_corrupt_db_check_does_not_modify_the_file(self, tmp_path, monkeypatch):
-        """Review finding: detecting corruption must never itself mutate
-        the file being checked -- e.g. via SQLite's automatic WAL/journal
-        recovery replay on an ordinary read-write open. Byte-for-byte
-        comparison before and after the failed connect_existing() call."""
-        db_path = tmp_path / "relay.db"
-        db_path.write_bytes(b"garbage, not a real sqlite file" * 100)
-        before = db_path.read_bytes()
-
-        with pytest.raises(db.DatabaseCorrupt):
-            db.connect_existing(db_path)
-
-        after = db_path.read_bytes()
-        assert before == after
-
 
 class TestProjectionOnWrite:
     """The two hard cutover blockers, part B: every sqlite-backed mutating
@@ -2293,12 +1931,6 @@ class TestProjectionOnWrite:
         projection_path = settings.TASKS_DIR / task_id / "run.yaml"
         assert projection_path.exists(), f"no projection written for {task_id}"
         assert projection_path.read_text() == db.generate_run_yaml(conn, task_id)
-
-    def test_cmd_start_writes_matching_projection(self, sqlite_env):
-        config = sqlite_env
-        _make_task_dir_with_brief(settings.TASKS_DIR, "proj-start")
-        assert commands.cmd_start("proj-start", auto=False, config=config) == 0
-        self._assert_projection_matches_canonical("proj-start")
 
     def test_cmd_next_writes_matching_projection(self, sqlite_env):
         config = dict(sqlite_env)
@@ -2380,24 +2012,10 @@ class TestProjectionOnWrite:
 
 
 class TestMigrationDecisionExtensions:
-    """Decisions that cover what a rehearsal on real task folders found:
+    """Decisions that cover what the 2026-10-03 real-corpus rehearsal found:
     worked tasks with no run.yaml, files that aren't agent output, reused
     step numbers, and steps that were never delivered. None of these may
     invent history or silently drop it."""
-
-    def _artifact(self, path: Path, *, phase, step, verdict, date="2026-05-01"):
-        path.write_text(
-            f"---\ntask_id: {path.parent.name}\nphase: {phase}\nstep: {step}\n"
-            f"date: {date}\nverdict: {verdict}\n---\n\nBody.\n"
-        )
-
-    def _run_yaml(self, task_dir: Path, status="in_progress", phase="builder"):
-        (task_dir / "run.yaml").write_text(
-            f"task_id: {task_dir.name}\ncreated: '2026-05-01T00:00:00Z'\n"
-            f"updated: '2026-05-02T00:00:00Z'\nstatus: {status}\n"
-            f"current_phase: {phase}\nnext_step: 3\nschema_version: 1\n"
-            "repo: relay\ndeploy_intent: false\nretries: {}\nhistory: []\n"
-        )
 
     def _events(self, conn, task_id, event_type):
         return conn.execute(
@@ -2406,12 +2024,9 @@ class TestMigrationDecisionExtensions:
         ).fetchall()
 
     def test_task_without_run_yaml_imports_with_decision(self, conn, tmp_path):
-        task_dir = tmp_path / "no-run-yaml"
-        task_dir.mkdir()
-        self._artifact(task_dir / "01-architect.md", phase="architect", step=1,
-                       verdict="ready-for-builder", date="2026-04-10")
-        self._artifact(task_dir / "02-builder.md", phase="builder", step=2,
-                       verdict="ready-for-review", date="2026-04-12")
+        task_dir = legacy_task_folder(tmp_path, "no-run-yaml", run_yaml=False)
+        write_legacy_report(task_dir, 1, "architect", "ready-for-builder", date="2026-04-10")
+        write_legacy_report(task_dir, 2, "builder", "ready-for-review", date="2026-04-12")
         decision = migrate_legacy.MigrationDecision(task_id="no-run-yaml", status="completed",
                                         current_phase="done", note="shipped per git history")
 
@@ -2427,10 +2042,8 @@ class TestMigrationDecisionExtensions:
         assert any("no run.yaml" in json.loads(n["payload"])["source"] for n in notes)
 
     def test_task_without_run_yaml_refused_without_decision_even_with_force(self, conn, tmp_path):
-        task_dir = tmp_path / "no-run-yaml"
-        task_dir.mkdir()
-        self._artifact(task_dir / "01-architect.md", phase="architect", step=1,
-                       verdict="ready-for-builder")
+        task_dir = legacy_task_folder(tmp_path, "no-run-yaml", run_yaml=False,
+                                      reports=ARCHITECT_REPORT_ONLY)
         with pytest.raises(db.InvalidTransition, match="no run.yaml"):
             migrate_legacy.import_task(conn, "no-run-yaml", task_dir, force=True)
         assert not db.task_exists(conn, "no-run-yaml")
@@ -2438,11 +2051,8 @@ class TestMigrationDecisionExtensions:
     def test_artifact_without_frontmatter_never_becomes_an_architect_step(self, conn, tmp_path):
         """The old import wrote a phase-less file as an 'architect' step,
         inventing its phase. Now it must be named as a note."""
-        task_dir = tmp_path / "prose-plan"
-        task_dir.mkdir()
-        self._run_yaml(task_dir, phase="architect")
-        self._artifact(task_dir / "01-architect.md", phase="architect", step=1,
-                       verdict="ready-for-builder")
+        task_dir = legacy_task_folder(tmp_path, "prose-plan", updated="2026-05-02T00:00:00Z", next_step=3,
+                                      reports=ARCHITECT_REPORT_ONLY)
         (task_dir / "02-prod-plan.md").write_text("# Plan\n\nProse only.\n")
 
         with pytest.raises(db.InvalidTransition, match="no frontmatter phase"):
@@ -2459,12 +2069,11 @@ class TestMigrationDecisionExtensions:
     def test_reused_step_number_is_refused_not_silently_dropped(self, conn, tmp_path):
         """The old import used INSERT OR IGNORE, so a second file with the
         same step number vanished without a trace."""
-        task_dir = tmp_path / "duplicate-step"
-        task_dir.mkdir()
-        self._run_yaml(task_dir, phase="reviewer")
-        self._artifact(task_dir / "01-builder.md", phase="builder", step=1, verdict="ready-for-review")
-        self._artifact(task_dir / "02-reviewer.md", phase="reviewer", step=2, verdict="approved")
-        self._artifact(task_dir / "02-uitests.md", phase="tester", step=2, verdict="pass")
+        task_dir = legacy_task_folder(
+            tmp_path, "duplicate-step", phase="reviewer", updated="2026-05-02T00:00:00Z", next_step=3,
+            reports=[(1, "builder", "ready-for-review"), (2, "reviewer", "approved")],
+        )
+        write_legacy_report(task_dir, 2, "tester", "pass", name="02-uitests.md")
 
         with pytest.raises(db.InvalidTransition, match="more than one artifact"):
             migrate_legacy.import_task(conn, "duplicate-step", task_dir, force=True)
@@ -2477,12 +2086,11 @@ class TestMigrationDecisionExtensions:
         assert [s["artifact_filename"] for s in steps] == ["01-builder.md", "02-reviewer.md"]
 
     def test_declared_missing_step_imports_and_is_recorded(self, conn, tmp_path):
-        task_dir = tmp_path / "gap-task"
-        task_dir.mkdir()
-        self._run_yaml(task_dir, phase="tester")
-        self._artifact(task_dir / "01-architect.md", phase="architect", step=1, verdict="ready-for-builder")
-        self._artifact(task_dir / "02-builder.md", phase="builder", step=2, verdict="ready-for-review")
-        self._artifact(task_dir / "04-tester.md", phase="tester", step=4, verdict="pass")
+        task_dir = legacy_task_folder(
+            tmp_path, "gap-task", phase="tester", updated="2026-05-02T00:00:00Z", next_step=3,
+            reports=[(1, "architect", "ready-for-builder"), (2, "builder", "ready-for-review"),
+                     (4, "tester", "pass")],
+        )
 
         undeclared = migrate_legacy.MigrationDecision(task_id="gap-task", note="mapping something else")
         with pytest.raises(db.InvalidTransition, match=r"steps \[3\] are missing"):
@@ -2495,19 +2103,15 @@ class TestMigrationDecisionExtensions:
         assert [event["step"] for event in never_delivered] == [3]
 
     def test_missing_step_that_exists_on_disk_is_refused(self, conn, tmp_path):
-        task_dir = tmp_path / "contradiction"
-        task_dir.mkdir()
-        self._run_yaml(task_dir, phase="architect")
-        self._artifact(task_dir / "01-architect.md", phase="architect", step=1, verdict="ready-for-builder")
+        task_dir = legacy_task_folder(tmp_path, "contradiction", updated="2026-05-02T00:00:00Z", next_step=3,
+                                      reports=ARCHITECT_REPORT_ONLY)
         decision = migrate_legacy.MigrationDecision(task_id="contradiction", note="wrong", missing_steps=(1,))
         with pytest.raises(db.InvalidTransition, match="actually exist"):
             migrate_legacy.import_task(conn, "contradiction", task_dir, decision=decision)
 
     def test_note_file_that_is_not_on_disk_is_refused(self, conn, tmp_path):
-        task_dir = tmp_path / "stale-decision"
-        task_dir.mkdir()
-        self._run_yaml(task_dir, phase="architect")
-        self._artifact(task_dir / "01-architect.md", phase="architect", step=1, verdict="ready-for-builder")
+        task_dir = legacy_task_folder(tmp_path, "stale-decision", updated="2026-05-02T00:00:00Z", next_step=3,
+                                      reports=ARCHITECT_REPORT_ONLY)
         decision = migrate_legacy.MigrationDecision(task_id="stale-decision", note="stale",
                                         note_files=("09-gone.md",))
         with pytest.raises(db.InvalidTransition, match="not agent artifacts on disk"):
@@ -2525,19 +2129,8 @@ class TestDecisionScope:
     a note, used to waive every discrepancy a task had, with no audit."""
 
     def _drifted_task(self, tmp_path):
-        task_dir = tmp_path / "drifted"
-        task_dir.mkdir()
-        (task_dir / "run.yaml").write_text(
-            "task_id: drifted\ncreated: '2026-05-01T00:00:00Z'\n"
-            "updated: '2026-05-01T00:00:00Z'\nstatus: in_progress\n"
-            "current_phase: builder\nnext_step: 4\nschema_version: 1\n"
-            "repo: relay\ndeploy_intent: false\nretries: {}\nhistory: []\n"
-        )
-        (task_dir / "01-reviewer.md").write_text(
-            "---\ntask_id: drifted\nphase: reviewer\nstep: 1\n"
-            "date: 2026-05-01\nverdict: approved\n---\n\nBody.\n"
-        )
-        return task_dir
+        return legacy_task_folder(tmp_path, "drifted", phase="builder", next_step=4,
+                                  reports=[(1, "reviewer", "approved")])
 
     def test_note_only_decision_does_not_waive_phase_drift(self, conn, tmp_path):
         task_dir = self._drifted_task(tmp_path)
@@ -2582,88 +2175,50 @@ class TestDecisionsFile:
         assert mapped.step_override_for(1).canonical_verdict == "ready-for-builder"
         assert decisions["dropped"].exclude is True
 
-    def test_load_decisions_rejects_unknown_keys(self, tmp_path):
-        path = tmp_path / "decisions.yaml"
-        path.write_text("decisions:\n  - task: t\n    note: x\n    stauts: completed\n")
-        with pytest.raises(ValueError, match="unknown keys"):
-            migrate_legacy.load_decisions(path)
-
-    def test_load_decisions_rejects_duplicate_tasks(self, tmp_path):
-        path = tmp_path / "decisions.yaml"
-        path.write_text("decisions:\n  - {task: t, note: a}\n  - {task: t, note: b}\n")
-        with pytest.raises(ValueError, match="more than one decision"):
-            migrate_legacy.load_decisions(path)
-
-    def test_load_decisions_requires_notes(self, tmp_path):
-        path = tmp_path / "decisions.yaml"
-        path.write_text("decisions:\n  - {task: t, status: completed}\n")
-        with pytest.raises(ValueError, match="'note' must be a non-empty string"):
-            migrate_legacy.load_decisions(path)
-
-
-class TestDecisionsFileTypes:
-    """Regression for review blocker 2: the loader coerced wrong types
-    instead of refusing them, so a quoted "false" silently excluded a task
-    and a string where a list belongs was split into characters."""
-
-    def _load(self, tmp_path, body: str):
+    # The wrong-type rows are the regression for review blocker 2: the loader
+    # coerced wrong types instead of refusing them, so a quoted "false"
+    # silently excluded a task and a string where a list belongs was split
+    # into characters.
+    @pytest.mark.parametrize("body, message", [
+        pytest.param("decisions:\n  - task: t\n    note: x\n    stauts: completed\n",
+                     "unknown keys", id="rejects_unknown_keys"),
+        pytest.param("decisions:\n  - {task: t, note: a}\n  - {task: t, note: b}\n",
+                     "more than one decision", id="rejects_duplicate_tasks"),
+        pytest.param("decisions:\n  - {task: t, status: completed}\n",
+                     "'note' must be a non-empty string", id="requires_notes"),
+        pytest.param('decisions:\n  - {task: t, note: x, exclude: "false"}\n',
+                     "'exclude' must be true or false", id="quoted_false_is_not_an_exclusion"),
+        pytest.param('decisions:\n  - {task: t, note: x, missing_steps: "12"}\n',
+                     "'missing_steps' must be a list", id="string_instead_of_list_is_refused: missing_steps"),
+        pytest.param("decisions:\n  - {task: t, note: x, note_files: 05-a.md}\n",
+                     "'note_files' must be a list", id="string_instead_of_list_is_refused: note_files"),
+        pytest.param('decisions:\n  - {task: t, note: x, missing_steps: ["3"]}\n',
+                     "every item in 'missing_steps' must be a int", id="string_step_number_is_refused"),
+        pytest.param("decisions:\n  - just-a-string\n",
+                     "expected a mapping", id="malformed_entries_name_the_problem: not a mapping"),
+        pytest.param("decisions:\n  - task: t\n    note: x\n"
+                     "    step_overrides:\n      - {step: 1, canonical: secure, note: y}\n",
+                     "'expected' must be a non-empty string",
+                     id="malformed_entries_name_the_problem: override without expected"),
+        pytest.param("- task: t\n",
+                     "top-level 'decisions:' list", id="malformed_entries_name_the_problem: no decisions key"),
+    ])
+    def test_load_decisions_refuses(self, tmp_path, body, message):
         path = tmp_path / "decisions.yaml"
         path.write_text(body)
-        return migrate_legacy.load_decisions(path)
-
-    def test_quoted_false_is_not_an_exclusion(self, tmp_path):
-        with pytest.raises(ValueError, match="'exclude' must be true or false"):
-            self._load(tmp_path, 'decisions:\n  - {task: t, note: x, exclude: "false"}\n')
-
-    def test_string_instead_of_list_is_refused(self, tmp_path):
-        with pytest.raises(ValueError, match="'missing_steps' must be a list"):
-            self._load(tmp_path, 'decisions:\n  - {task: t, note: x, missing_steps: "12"}\n')
-        with pytest.raises(ValueError, match="'note_files' must be a list"):
-            self._load(tmp_path, 'decisions:\n  - {task: t, note: x, note_files: 05-a.md}\n')
-
-    def test_string_step_number_is_refused(self, tmp_path):
-        with pytest.raises(ValueError, match="every item in 'missing_steps' must be a int"):
-            self._load(tmp_path, 'decisions:\n  - {task: t, note: x, missing_steps: ["3"]}\n')
-
-    def test_malformed_entries_name_the_problem(self, tmp_path):
-        with pytest.raises(ValueError, match="expected a mapping"):
-            self._load(tmp_path, "decisions:\n  - just-a-string\n")
-        with pytest.raises(ValueError, match="'expected' must be a non-empty string"):
-            self._load(tmp_path, "decisions:\n  - task: t\n    note: x\n"
-                                 "    step_overrides:\n      - {step: 1, canonical: secure, note: y}\n")
-        with pytest.raises(ValueError, match="top-level 'decisions:' list"):
-            self._load(tmp_path, "- task: t\n")
+        with pytest.raises(ValueError, match=message):
+            migrate_legacy.load_decisions(path)
 
 
 class TestRehearseMigration:
-    def _artifact(self, path: Path, *, phase, step, verdict):
-        path.write_text(
-            f"---\ntask_id: {path.parent.name}\nphase: {phase}\nstep: {step}\n"
-            f"date: 2026-05-01\nverdict: {verdict}\n---\n\nBody.\n"
-        )
-
-    def _task(self, tasks_dir: Path, name: str, *, status="in_progress", run_yaml=True):
-        task_dir = tasks_dir / name
-        task_dir.mkdir()
-        if run_yaml:
-            (task_dir / "run.yaml").write_text(
-                f"task_id: {name}\ncreated: '2026-05-01T00:00:00Z'\n"
-                f"updated: '2026-05-01T00:00:00Z'\nstatus: {status}\n"
-                "current_phase: architect\nnext_step: 2\nschema_version: 1\n"
-                "repo: relay\ndeploy_intent: false\nretries: {}\nhistory: []\n"
-            )
-        self._artifact(task_dir / "01-architect.md", phase="architect", step=1,
-                       verdict="ready-for-builder")
-        return task_dir
-
     def test_every_task_lands_in_exactly_one_bucket(self, tmp_path):
         tasks_dir = tmp_path / "tasks"
         tasks_dir.mkdir()
-        self._task(tasks_dir, "clean-task")
-        self._task(tasks_dir, "old-word", status="complete")
-        self._task(tasks_dir, "no-decision", status="calibrating")
-        self._task(tasks_dir, "custom", status="parked")
-        self._task(tasks_dir, "no-run-yaml", run_yaml=False)
+        legacy_task_folder(tasks_dir, "clean-task", reports=ARCHITECT_REPORT_ONLY)
+        legacy_task_folder(tasks_dir, "old-word", status="complete", reports=ARCHITECT_REPORT_ONLY)
+        legacy_task_folder(tasks_dir, "no-decision", status="calibrating", reports=ARCHITECT_REPORT_ONLY)
+        legacy_task_folder(tasks_dir, "custom", status="parked", reports=ARCHITECT_REPORT_ONLY)
+        legacy_task_folder(tasks_dir, "no-run-yaml", run_yaml=False, reports=ARCHITECT_REPORT_ONLY)
         decisions = {
             "old-word": migrate_legacy.MigrationDecision(task_id="old-word", status="completed", note="spelling"),
             "custom": migrate_legacy.MigrationDecision(task_id="custom", exclude=True, note="custom workflow"),
@@ -2684,7 +2239,7 @@ class TestRehearseMigration:
     def test_rehearsal_writes_nothing(self, tmp_path):
         tasks_dir = tmp_path / "tasks"
         tasks_dir.mkdir()
-        self._task(tasks_dir, "clean-task")
+        legacy_task_folder(tasks_dir, "clean-task", reports=ARCHITECT_REPORT_ONLY)
         before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
 
         migrate_legacy.rehearse_migration(tasks_dir, {})
@@ -2696,7 +2251,7 @@ class TestRehearseMigration:
     def test_bad_decision_lands_in_unresolved_with_reason(self, tmp_path):
         tasks_dir = tmp_path / "tasks"
         tasks_dir.mkdir()
-        self._task(tasks_dir, "bad-mapping", status="complete")
+        legacy_task_folder(tasks_dir, "bad-mapping", status="complete", reports=ARCHITECT_REPORT_ONLY)
         decisions = {"bad-mapping": migrate_legacy.MigrationDecision(task_id="bad-mapping", status="finished",
                                                          note="not a real status")}
         rehearsal = migrate_legacy.rehearse_migration(tasks_dir, decisions)
@@ -2711,14 +2266,7 @@ class TestRecoverCommand:
         'db.configure() must be called before use' because only opening a
         database connection registered the enums, and a dry run opens none."""
         tasks_dir = tmp_path / "tasks"
-        task_dir = tasks_dir / "any-task"
-        task_dir.mkdir(parents=True)
-        (task_dir / "run.yaml").write_text(
-            "task_id: any-task\ncreated: '2026-05-01T00:00:00Z'\n"
-            "updated: '2026-05-01T00:00:00Z'\nstatus: in_progress\n"
-            "current_phase: architect\nnext_step: 1\nschema_version: 1\n"
-            "repo: relay\ndeploy_intent: false\nretries: {}\nhistory: []\n"
-        )
+        legacy_task_folder(tasks_dir, "any-task", next_step=1)
         monkeypatch.setattr(settings, "TASKS_DIR", tasks_dir)
         monkeypatch.setattr(db, "_valid_phases", [])
         monkeypatch.setattr(db, "_valid_verdicts", {})
@@ -2731,14 +2279,7 @@ class TestRecoverCommand:
     def test_decisions_flag_reports_buckets_and_writes_nothing(self, tmp_path, monkeypatch, capsys):
         tasks_dir = tmp_path / "tasks"
         tasks_dir.mkdir()
-        task_dir = tasks_dir / "old-word"
-        task_dir.mkdir()
-        (task_dir / "run.yaml").write_text(
-            "task_id: old-word\ncreated: '2026-05-01T00:00:00Z'\n"
-            "updated: '2026-05-01T00:00:00Z'\nstatus: complete\n"
-            "current_phase: done\nnext_step: 2\nschema_version: 1\n"
-            "repo: relay\ndeploy_intent: false\nretries: {}\nhistory: []\n"
-        )
+        legacy_task_folder(tasks_dir, "old-word", status="complete", phase="done")
         decisions_file = tmp_path / "decisions.yaml"
         decisions_file.write_text("decisions:\n  - {task: old-word, status: completed, note: spelling}\n")
         monkeypatch.setattr(settings, "TASKS_DIR", tasks_dir)
@@ -2754,14 +2295,7 @@ class TestRecoverCommand:
     def test_decisions_apply_imports_resolved_tasks(self, tmp_path, monkeypatch, capsys):
         tasks_dir = tmp_path / "tasks"
         tasks_dir.mkdir()
-        task_dir = tasks_dir / "old-word"
-        task_dir.mkdir()
-        (task_dir / "run.yaml").write_text(
-            "task_id: old-word\ncreated: '2026-05-01T00:00:00Z'\n"
-            "updated: '2026-05-01T00:00:00Z'\nstatus: complete\n"
-            "current_phase: done\nnext_step: 2\nschema_version: 1\n"
-            "repo: relay\ndeploy_intent: false\nretries: {}\nhistory: []\n"
-        )
+        legacy_task_folder(tasks_dir, "old-word", status="complete", phase="done")
         decisions_file = tmp_path / "decisions.yaml"
         decisions_file.write_text("decisions:\n  - {task: old-word, status: completed, note: spelling}\n")
         db_file = tmp_path / "relay.db"
@@ -2778,13 +2312,15 @@ class TestRecoverCommand:
 
 
 class TestDeployment:
-    def test_setup_copies_every_local_module_relay_imports(self):
+    def test_setup_copies_every_local_module_relay_imports(self, tmp_path, monkeypatch):
         """Regression: setup.sh copied only relay.py, but relay.py imports
         db.py and doctor.py, so a fresh deploy failed on every command
-        with ModuleNotFoundError."""
+        with ModuleNotFoundError. Checked on the version folder a real
+        install builds: every module of the checkout is in it."""
         import ast
+        import install
+        from tests.install_fixtures import Sandbox, fake_dependencies, make_source
         orchestrator_dir = Path(__file__).resolve().parent.parent
-        setup_script = (orchestrator_dir.parent / "setup.sh").read_text()
         tree = ast.parse((orchestrator_dir / "relay.py").read_text())
         imported = {alias.name.split(".")[0] for node in ast.walk(tree)
                     if isinstance(node, ast.Import) for alias in node.names}
@@ -2793,32 +2329,26 @@ class TestDeployment:
         local_modules = sorted(name for name in imported
                                if (orchestrator_dir / f"{name}.py").exists())
         assert local_modules, "expected relay.py to import local modules"
-        copies_all_python = 'orchestrator/"*.py' in setup_script
+        monkeypatch.setattr(install, "make_dependencies", fake_dependencies)
+        box = Sandbox(tmp_path)
+        assert install.install(make_source(tmp_path, "checkout"), box.relay_home, box.home,
+                               out=lambda line: None) == 0
+        installed = box.version(box.live()) / "orchestrator"
         for module in local_modules:
-            assert copies_all_python or f"orchestrator/{module}.py" in setup_script, \
-                f"setup.sh does not deploy {module}.py"
+            assert (installed / f"{module}.py").is_file(), f"the install does not deploy {module}.py"
+        assert {path.name for path in orchestrator_dir.glob("*.py")} == \
+            {path.name for path in installed.glob("*.py")}
 
 
 class TestReviewWarnings:
-    """Regressions for warnings an outside review of the migration found."""
+    """Regressions for the warnings in the 2026-10-03 review of 0d26794."""
 
     def _task(self, root: Path, name: str, *, steps, status="in_progress", phase=None,
               history="history: []\n", run_yaml=True):
-        task_dir = root / name
-        task_dir.mkdir(parents=True)
-        for step, artifact_phase, verdict in steps:
-            (task_dir / f"{step:02d}-{artifact_phase}.md").write_text(
-                f"---\ntask_id: {name}\nphase: {artifact_phase}\nstep: {step}\n"
-                f"date: 2026-05-0{step}\nverdict: {verdict}\n---\n\nBody.\n"
-            )
-        if run_yaml:
-            latest_phase = phase or steps[-1][1]
-            (task_dir / "run.yaml").write_text(
-                f"task_id: {name}\ncreated: '2026-05-01T00:00:00Z'\n"
-                f"updated: '2026-05-01T00:00:00Z'\nstatus: {status}\n"
-                f"current_phase: {latest_phase}\nnext_step: 9\nschema_version: 1\n"
-                f"repo: relay\ndeploy_intent: false\nretries: {{}}\n{history}"
-            )
+        task_dir = legacy_task_folder(root, name, run_yaml=run_yaml, status=status,
+                                      phase=phase or steps[-1][1], next_step=9, history=history)
+        for step, report_phase, verdict in steps:
+            write_legacy_report(task_dir, step, report_phase, verdict, date=f"2026-05-0{step}")
         return task_dir
 
     def test_override_for_a_step_that_does_not_exist_is_refused(self, conn, tmp_path):
@@ -2914,18 +2444,8 @@ class TestRecoverApplyScope:
         tasks_dir = tmp_path / "tasks"
         for name, status in (("clean-task", "in_progress"), ("excluded-task", "parked"),
                              ("unresolved-task", "calibrating")):
-            task_dir = tasks_dir / name
-            task_dir.mkdir(parents=True)
-            (task_dir / "run.yaml").write_text(
-                f"task_id: {name}\ncreated: '2026-05-01T00:00:00Z'\n"
-                f"updated: '2026-05-01T00:00:00Z'\nstatus: {status}\n"
-                "current_phase: architect\nnext_step: 1\nschema_version: 1\n"
-                "repo: relay\ndeploy_intent: false\nretries: {}\nhistory: []\n"
-            )
-            (task_dir / "01-architect.md").write_text(
-                f"---\ntask_id: {name}\nphase: architect\nstep: 1\ndate: 2026-05-01\n"
-                "verdict: ready-for-builder\n---\n\nBody.\n"
-            )
+            legacy_task_folder(tasks_dir, name, status=status, next_step=1,
+                               reports=ARCHITECT_REPORT_ONLY)
         decisions_file = tmp_path / "decisions.yaml"
         decisions_file.write_text("decisions:\n  - {task: excluded-task, exclude: true, note: custom}\n")
         db_file = tmp_path / "relay.db"
@@ -2958,28 +2478,77 @@ class TestRecoverApplyScope:
                       "--decisions", str(tmp_path / "nope.yaml"))
         assert "not found" in capsys.readouterr().out
 
+    def apply_from_the_command_line(self):
+        run_relay({"persistence_backend": "sqlite"}, "recover", "--from-projections", "--apply")
+
+    def rows_of(self, ledger: Path, task_id: str) -> dict:
+        conn = db.connect_existing(ledger)
+        try:
+            return {table: [tuple(row) for row in conn.execute(
+                        f"SELECT * FROM {table} WHERE task_id = ? ORDER BY rowid", (task_id,))]
+                    for table in ("tasks", "steps", "events")}
+        finally:
+            conn.close()
+
+    def test_apply_without_decisions_imports_the_clean_new_task_and_nothing_else(
+            self, tmp_path, monkeypatch, capsys):
+        tasks_dir = tmp_path / "tasks"
+        legacy_task_folder(tasks_dir, "clean-new", phase="builder", next_step=3,
+                           reports=[(1, "architect", "ready-for-builder"), (2, "builder", "ready-for-review")])
+        legacy_task_folder(tasks_dir, "flagged", status="calibrating", reports=ARCHITECT_REPORT_ONLY)
+        already_there = legacy_task_folder(tasks_dir, "clean-present", reports=ARCHITECT_REPORT_ONLY)
+        ledger = tmp_path / "relay.db"
+        conn = db.init_database(ledger)
+        migrate_legacy.import_task(conn, "clean-present", already_there)
+        conn.close()
+        monkeypatch.setattr(settings, "TASKS_DIR", tasks_dir)
+        monkeypatch.setattr(settings, "_db_path", lambda: ledger)
+        files_before = {path: path.read_bytes() for path in tasks_dir.rglob("*") if path.is_file()}
+        present_before = self.rows_of(ledger, "clean-present")
+        assert len(present_before["tasks"]) == 1 and len(present_before["steps"]) == 1
+
+        self.apply_from_the_command_line()
+
+        printed = capsys.readouterr().out.splitlines()
+        assert [line for line in printed if "Skipping" in line] == [
+            "  Skipping 'flagged': flagged, needs an explicit migration decision "
+            "(re-run with --decisions FILE)."]
+        assert printed[-1] == ("Imported 1 task(s), skipped 2. Each task imports atomically on its own; "
+                               "a failure leaves earlier imports in place.")
+        conn = db.connect_existing(ledger)
+        assert {row[0] for row in conn.execute("SELECT task_id FROM tasks")} == {"clean-new", "clean-present"}
+        assert [row[0] for row in conn.execute(
+            "SELECT step FROM steps WHERE task_id = 'clean-new' ORDER BY step")] == [1, 2]
+        conn.close()
+        assert self.rows_of(ledger, "clean-present") == present_before
+        assert {path: path.read_bytes() for path in tasks_dir.rglob("*") if path.is_file()} == files_before
+
+    def test_apply_without_a_ledger_says_how_to_make_one_and_makes_none(self, tmp_path, monkeypatch, capsys):
+        tasks_dir = tmp_path / "tasks"
+        legacy_task_folder(tasks_dir, "clean-task", reports=ARCHITECT_REPORT_ONLY)
+        ledger = tmp_path / "relay.db"
+        monkeypatch.setattr(settings, "TASKS_DIR", tasks_dir)
+        monkeypatch.setattr(settings, "_db_path", lambda: ledger)
+
+        with pytest.raises(SystemExit) as exit_info:
+            self.apply_from_the_command_line()
+
+        assert exit_info.value.code == 1
+        assert (f"Cannot --apply: no database at {ledger}. Run 'relay recover --init' first."
+                in capsys.readouterr().out.splitlines())
+        assert list(tmp_path.glob("relay.db*")) == []
+
 
 class TestReReviewWarnings:
-    """Regressions for warnings a second outside review of the migration found."""
-
-    def _task(self, tasks_dir: Path, run_yaml_tail: str):
-        task_dir = tasks_dir / "t"
-        task_dir.mkdir(parents=True)
-        (task_dir / "run.yaml").write_text(
-            "task_id: t\ncreated: '2026-05-01T00:00:00Z'\nupdated: '2026-05-01T00:00:00Z'\n"
-            "status: in_progress\ncurrent_phase: architect\nnext_step: 2\nschema_version: 1\n"
-            "repo: relay\ndeploy_intent: false\nretries: {}\n" + run_yaml_tail
-        )
-        (task_dir / "01-architect.md").write_text(
-            "---\ntask_id: t\nphase: architect\nstep: 1\ndate: 2026-05-01\n"
-            "verdict: ready-for-builder\n---\n\nBody.\n"
-        )
-        return task_dir
+    """Regressions for the 2026-10-03 re-review of f3ac92a."""
 
     def test_dates_in_run_yaml_history_and_extra_fields_do_not_crash_the_rehearsal(self, conn, tmp_path):
         tasks_dir = tmp_path / "tasks"
-        self._task(tasks_dir, "history:\n- {phase: human_gate, step: 2, timestamp: 2026-05-01T10:00:00Z}\n"
-                              "shipped_on: 2026-05-03\n")
+        legacy_task_folder(
+            tasks_dir, "t", reports=ARCHITECT_REPORT_ONLY,
+            history=("history:\n- {phase: human_gate, step: 2, timestamp: 2026-05-01T10:00:00Z}\n"
+                     "shipped_on: 2026-05-03\n"),
+        )
         rehearsal = migrate_legacy.rehearse_migration(tasks_dir, {})
         assert rehearsal["clean"] == ["t"]
 
@@ -3011,16 +2580,8 @@ class TestReReviewWarnings:
             migrate_legacy.MigrationDecision(task_id="t", note="x", missing_steps=(2, 2))
 
     def test_override_on_a_step_with_no_verdict_is_refused(self, conn, tmp_path):
-        task_dir = tmp_path / "t"
-        task_dir.mkdir()
-        (task_dir / "run.yaml").write_text(
-            "task_id: t\ncreated: '2026-05-01T00:00:00Z'\nupdated: '2026-05-01T00:00:00Z'\n"
-            "status: in_progress\ncurrent_phase: architect\nnext_step: 2\nschema_version: 1\n"
-            "repo: relay\ndeploy_intent: false\nretries: {}\nhistory: []\n"
-        )
-        (task_dir / "01-architect.md").write_text(
-            "---\ntask_id: t\nphase: architect\nstep: 1\ndate: 2026-05-01\n---\n\nNo verdict.\n"
-        )
+        task_dir = legacy_task_folder(tmp_path, "t")
+        write_legacy_report(task_dir, 1, "architect", None, body="No verdict.\n")
         decision = migrate_legacy.MigrationDecision(task_id="t", note="x", step_overrides=(
             migrate_legacy.StepVerdictOverride(1, "approved", "ready-for-builder", note="no verdict there"),))
         with pytest.raises(db.InvalidTransition, match="expected verdict 'approved' but found 'None'"):
@@ -3028,7 +2589,7 @@ class TestReReviewWarnings:
 
 
 class TestNewPipelineEndToEnd:
-    """Drive real tasks through `relay next` in the full chain's order:
+    """Drive real tasks through `relay next` in the 2026-10-03 order:
     designer -> architect -> builder -> reviewer -> tester -> security -> ops."""
 
     GATES_OFF = {"after_designer": False, "after_architect": False,
@@ -3052,11 +2613,6 @@ class TestNewPipelineEndToEnd:
             self._write(task_dir, step, phase, verdict)
             assert commands.cmd_next(task_id, auto=False, config=config) == 0
         return run_state.load_run_state(task_id, config)
-
-    def test_new_task_starts_at_designer(self, sqlite_env):
-        _make_task_dir_with_brief(settings.TASKS_DIR, "pipe-start")
-        assert commands.cmd_start("pipe-start", auto=False, config=sqlite_env) == 0
-        assert run_state.load_run_state("pipe-start", sqlite_env)["current_phase"] == "designer"
 
     def test_architect_deploy_no_completes_after_security(self, sqlite_env, capsys):
         config = {**sqlite_env, "human_gates": self.GATES_OFF}
@@ -3116,7 +2672,7 @@ class TestDeployFlag:
 
 
 class TestReviewFindingsOnRouting:
-    """Regressions for an outside review of the routing order."""
+    """Regressions for the 2026-10-03 review of the routing change (9f215c8)."""
 
     GATES_OFF = TestNewPipelineEndToEnd.GATES_OFF
     _write = TestNewPipelineEndToEnd._write

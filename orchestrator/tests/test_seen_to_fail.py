@@ -9,7 +9,6 @@ import json
 import shlex
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 import pytest
@@ -19,14 +18,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import commands
 import evidence
 import read_api
-import scratch_checkout
 import seen_to_fail
 import settings
 from seen_to_fail import Case
-from tests.git_fixtures import cases_repo, commit_all, commit_of, git, write_cases, write_profile  # noqa: F401  (fixtures)
-from tests.test_evidence import UP_TO_BUILD, current, task_in_repo
+from tests.git_fixtures import (  # noqa: F401  (cases_repo is a fixture)
+    cases_repo, commit_all, commit_of, git, own_temp_folder, scratch_folders_in, write_cases, write_profile,
+)
 from tests.arbiter_fixtures import stand_at_the_gate
-from tests.test_send_back import config, finish_step  # noqa: F401  (config is a fixture)
+from tests.walk_fixtures import (  # noqa: F401  (config is a fixture)
+    UP_TO_BUILD, config, current, finish_step, task_in_repo,
+)
 
 # The reason Seen to fail gives when the base run stopped before any test ran.
 STOPPED_BEFORE_TESTS = "the run at the base stopped before any test ran"
@@ -46,10 +47,6 @@ def worktree_state(repo: Path) -> tuple[str, str]:
     return (git(repo, "status", "--porcelain"), git(repo, "status", "--porcelain", "--ignored"))
 
 
-def scratch_folders() -> set[Path]:
-    return set(Path(tempfile.gettempdir()).glob(f"{scratch_checkout.FOLDER_PREFIX}*"))
-
-
 class TestSeenToFailRuns:
     def test_new_tests_are_run_at_base_and_each_case_is_recorded(self, config, cases_repo, capsys):
         task_in_repo("seen", config, cases_repo, UP_TO_BUILD)
@@ -58,7 +55,7 @@ class TestSeenToFailRuns:
         assert commands.cmd_next("seen", auto=False, config=config) == 0
         finish_step("seen", config, "approved")
         assert commands.cmd_next("seen", auto=False, config=config) == 0
-        # A Tester's concerns go to the Arbiter; `relay next`
+        # A Tester's concerns go to the Arbiter (since 2026-11-20); `relay next`
         # shows the run's result as it moves on.
         capsys.readouterr()
         finish_step("seen", config, "pass_with_concerns")
@@ -150,14 +147,14 @@ class TestSeenToFailRuns:
         # The run in the worktree writes its own (ignored) report there.
         (cases_repo / "reports").mkdir()
         (cases_repo / "reports" / "junit.xml").write_text("")
-        before, folders_before = worktree_state(cases_repo), scratch_folders()
+        before, temp_folder = worktree_state(cases_repo), own_temp_folder(tmp_path, monkeypatch)
         run = evidence.run_tests(cases_repo, tmp_path / "log.txt", base_commit=commit_of(cases_repo), timeout_seconds=3)
         assert run.outcome == "passed"
         assert run.seen_to_fail["status"] == "could_not_check"
         assert run.seen_to_fail["could_not_check"] == 2
         assert run.seen_to_fail["reason"] == "the run at the base was stopped after 3 seconds"
         assert worktree_state(cases_repo) == before
-        assert scratch_folders() == folders_before
+        assert scratch_folders_in(temp_folder) == []
 
     def test_a_branch_that_changes_no_test_file_runs_nothing_at_base(self, cases_repo, tmp_path):
         git(cases_repo, "checkout", "-q", "-b", "relay/task")
@@ -213,17 +210,14 @@ class TestSeenToFailRuns:
                        cwd=cases_repo, check=True)
         git(cases_repo, "commit", "-q", "-m", "a test file with an odd name")
         subprocess.run([b"git", b"update-index", b"--skip-worktree", odd_name], cwd=cases_repo, check=True)
-        # A temp folder of its own, so other runs' scratch folders do not count.
-        monkeypatch.setenv("TMPDIR", str(tmp_path / "temp"))
-        (tmp_path / "temp").mkdir()
-        monkeypatch.setattr(tempfile, "tempdir", None)
+        temp_folder = own_temp_folder(tmp_path, monkeypatch)
         run = evidence.run_tests(cases_repo, tmp_path / "log.txt", base_commit=commit_of(cases_repo))
         assert run.outcome == "passed"
         assert run.seen_to_fail["status"] == "could_not_check"
         assert run.seen_to_fail["reason"] == "a changed test file's name is not UTF-8: tests/test_.txt"
         assert "Seen to fail at base: could not check (a changed test file's name is not UTF-8" in (
             evidence.summary(json.loads(json.dumps(run.to_record()))))
-        assert list((tmp_path / "temp").iterdir()) == []
+        assert list(temp_folder.iterdir()) == []
 
     def test_a_test_file_with_pathspec_magic_in_its_name_is_overlaid_literally(self, cases_repo, tmp_path):
         """Git reads a path that starts with ":(" as pathspec magic; read that

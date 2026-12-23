@@ -5,7 +5,7 @@ anything, what a small text can make that loader do."""
 import datetime
 import math
 import re
-import time
+from dataclasses import dataclass
 
 import pytest
 import yaml
@@ -55,6 +55,41 @@ def refused(reason: str):
     return pytest.raises(bounded_yaml.NotRead, match=f"^{re.escape(reason)}$")
 
 
+@dataclass
+class ParserWork:
+    """What reading one text asked of YAML's parser."""
+    events: int = 0
+    characters: int = 0
+
+
+# No text in this file needs the parser for more events than this before it
+# is read or refused. The stand-in parser stops there, so a reader that asks
+# for every event of a hostile text fails its test at once and does not hang.
+MOST_EVENTS_HANDED_OUT = 1_000
+
+
+def parser_work(monkeypatch) -> ParserWork:
+    """Stand in for yaml.parse, which bounded_yaml reads through, with a
+    twin that hands out the same events and counts them, and notes how many
+    characters the scanner had consumed at each one. The count is the
+    measure of work: unlike a clock, it is the same on a busy machine."""
+    work = ParserWork()
+
+    def parse(text, Loader):
+        loader = Loader(text)
+        try:
+            while loader.check_event():
+                work.events += 1
+                work.characters = loader.index
+                if work.events > MOST_EVENTS_HANDED_OUT:
+                    raise AssertionError(f"asked for more than {MOST_EVENTS_HANDED_OUT:,} events")
+                yield loader.get_event()
+        finally:
+            loader.dispose()
+    monkeypatch.setattr(bounded_yaml.yaml, "parse", parse)
+    return work
+
+
 def same(first, second) -> bool:
     """Equal in value and in type all the way down; NaN is NaN."""
     if type(first) is not type(second):
@@ -90,11 +125,14 @@ class TestWhatIsRead:
 
 
 class TestWhatIsNotRead:
-    def test_securitys_merge_key_file_is_refused_before_anything_is_built(self, nothing_composed):
-        started = time.monotonic()
+    def test_securitys_merge_key_file_is_refused_before_anything_is_built(self, nothing_composed,
+                                                                          monkeypatch):
+        """The first anchor is the fifth event: the stream, the document,
+        the mapping, the key `m0`, then the anchored mapping."""
+        work = parser_work(monkeypatch)
         with refused(bounded_yaml.HOLDS_A_REFERENCE):
             bounded_yaml.load(SECURITYS_MERGE_KEYS)
-        assert time.monotonic() - started < 1
+        assert work.events == 5
 
     @pytest.mark.parametrize("text", ["a: &here b\n", "a: b\nc: *a\n", "a:\n  <<: {b: c}\n", "a: [<<]\n"],
                              ids=["an anchor", "an alias", "a merge key", "an unquoted << as a value"])
@@ -106,7 +144,7 @@ class TestWhatIsNotRead:
         bounded_yaml.CANNOT_BE_BUILT, bounded_yaml.CANNOT_BE_BUILT,
         bounded_yaml.HOLDS_A_TAG, bounded_yaml.HOLDS_A_TAG]), ids=BAD_VALUE_NAMES)
     def test_a_value_yamls_loader_raised_on_is_not_read(self, text, reason, nothing_composed):
-        """YAML's loader raised ValueError or
+        """Security's finding 2: YAML's loader raised ValueError or
         AttributeError on these, not one of its own errors."""
         with refused(reason):
             bounded_yaml.load(text)
@@ -137,11 +175,17 @@ class TestWhatIsNotRead:
         else:
             assert bounded_yaml.load(text) is not None
 
-    def test_nesting_30_000_deep_is_refused_in_a_second(self):
-        started = time.monotonic()
-        with refused(bounded_yaml.TOO_DEEP):
-            bounded_yaml.load("a: " + "[" * 30_000 + "]" * 30_000 + "\n")
-        assert time.monotonic() - started < 1
+    def test_nesting_far_past_the_limit_is_refused_after_the_same_work_at_any_depth(self, monkeypatch):
+        """The parser is asked for the events down to the first level past
+        the limit and no more, however deep the text goes on."""
+        work_at = {}
+        for depth in (30_000, 300_000):
+            work_at[depth] = parser_work(monkeypatch)
+            with refused(bounded_yaml.TOO_DEEP):
+                bounded_yaml.load("a: " + "[" * depth + "]" * depth + "\n")
+        assert work_at[30_000].events == work_at[300_000].events
+        assert work_at[30_000].characters == work_at[300_000].characters
+        assert work_at[30_000].events <= bounded_yaml.MOST_DEPTH + 4
 
     def test_a_second_document_is_not_read(self):
         with refused(bounded_yaml.MORE_THAN_ONE_DOCUMENT):

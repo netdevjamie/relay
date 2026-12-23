@@ -27,4 +27,5 @@ jobs:
           pip install pytest
 
       - name: Run tests
-        run: pytest -q --basetemp="$RUNNER_TEMP/pytest" orchestrator/tests tools/tests
+        working-directory: orchestrator
+        run: python -m pytest tests/ ../tools/tests -q

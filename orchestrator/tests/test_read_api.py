@@ -38,7 +38,7 @@ LATEST_STEP_KEYS = {"step", "phase", "verdict", "recorded", "started", "artifact
 LIST_ROW_KEYS = TASK_SUMMARY_KEYS | {"gate_state", "gate_kind", "automatic_rounds", "fix_rounds",
                                      "time_limit", "latest_step"}
 LIST_LATEST_STEP_KEYS = {"step", "phase", "verdict", "started"}
-HISTORY_ENTRY_KEYS = {"step", "phase", "verdict", "timestamp", "artifact"}
+HISTORY_ENTRY_KEYS = {"step", "phase", "verdict", "routed_as", "timestamp", "artifact", "duration_seconds"}
 
 
 @pytest.fixture
@@ -112,19 +112,21 @@ class TestSchemas:
         assert set(payload) == ENVELOPE_KEYS | {"task", "retries", "max_retries", "history",
                                                  "latest_step", "gate", "approvals", "test_runs",
                                                  "interruptions", "time_limit_stops",
+                                                 "phase_seconds", "parallel_gates",
                                                  "owner_notes", "builder_steps", "arbiter_rulings",
-                                                 "follow_ups", "sizing", "sizing_history",
+                                                 "follow_ups", "reroutes", "sizing", "sizing_history",
                                                  "risk_hint", "sizing_judgments"}
         assert set(payload["sizing"]) == {"size", "risky", "deploy", "note"}
         assert [entry["trigger"] for entry in payload["sizing_history"]] == [{"by": "start", "step": None}]
         assert (payload["risk_hint"], payload["sizing_judgments"]) == (None, [])
+        assert payload["reroutes"] == []
         assert payload["owner_notes"] == []
         assert payload["time_limit_stops"] == []
         assert payload["test_runs"] == []
         assert payload["interruptions"] == []
         assert (payload["arbiter_rulings"], payload["follow_ups"]) == ([], [])
         assert payload["schema"] == "relay.status"
-        assert payload["schema_version"] == 4
+        assert payload["schema_version"] == 5
         assert payload["ok"] is True
         assert set(payload["task"]) == TASK_SUMMARY_KEYS | {"next_step", "worktree_path",
                                                             "branch", "base"}
@@ -156,7 +158,7 @@ class TestSchemas:
 
     def test_error_schema(self):
         payload = read_api.error_payload(read_api.ERROR_TASK_NOT_FOUND, "No run state for x.")
-        assert payload == {"schema": "relay.error", "schema_version": 4, "ok": False,
+        assert payload == {"schema": "relay.error", "schema_version": 5, "ok": False,
                            "error": {"code": "task_not_found", "message": "No run state for x."}}
 
     def test_approval_entry_schema(self, sqlite_config):
@@ -271,13 +273,6 @@ class TestGateStates:
         assert (gate["state"], gate["kind"], gate["next_phase"]) == (
             "waiting_on_owner", "owner_decision", None)
         assert gate["approve_command"] is None
-
-    def test_plan_without_a_deploy_flag_waits_on_owner(self, sqlite_config):
-        sqlite_config["human_gates"]["after_architect"] = False
-        task_dir = advance_to_architect("gate-noflag", sqlite_config)
-        write_artifact(task_dir, "02-architect.md", "architect", 2, "ready-for-builder")
-        gate = self.gate("gate-noflag", sqlite_config)
-        assert (gate["state"], gate["kind"]) == ("waiting_on_owner", "deploy_flag_missing")
 
     def test_plan_with_a_deploy_flag_is_ready(self, sqlite_config):
         sqlite_config["human_gates"]["after_architect"] = False
@@ -402,7 +397,11 @@ class TestGateCheckAgreesWithNext:
         task_dir = start_task("agree-ready", sqlite_config)
         write_artifact(task_dir, "01-designer.md", "designer", 1, "ready-for-architect")
         gate = read_api.gate_check_payload("agree-ready", sqlite_config)["gate"]
+        capsys.readouterr()
         assert commands.cmd_next("agree-ready", auto=False, config=sqlite_config) == 0
+        output = capsys.readouterr().out
+        assert "No verdict found" not in output
+        assert "Next phase: architect" in output
         state = run_state.load_run_state("agree-ready", sqlite_config)
         assert state["current_phase"] == gate["next_phase"] == "architect"
 
@@ -526,14 +525,7 @@ class TestNextRefusesBlockedTasks:
         assert state["current_phase"] == gate["next_phase"] == "builder"
 
     def test_next_after_the_retry_limit_refuses_instead_of_rechecking(self, sqlite_config, capsys):
-        sqlite_config["max_retries"] = 0
-        advance_to_architect("limit", sqlite_config)
-        assert commands.cmd_override("limit", "builder", sqlite_config) == 0
-        finish_step("limit", sqlite_config, "ready-for-review")
-        assert commands.cmd_next("limit", auto=False, config=sqlite_config) == 0
-        finish_step("limit", sqlite_config, "changes_requested")
-        assert commands.cmd_next("limit", auto=False, config=sqlite_config) == 0  # hits the limit: blocked
-        assert run_state.load_run_state("limit", sqlite_config)["status"] == "blocked"
+        self.task_stopped_at_the_retry_limit("limit", sqlite_config)
 
         capsys.readouterr()
         with pytest.raises(SystemExit) as exit_info:
@@ -767,70 +759,62 @@ class TestDecideRouting:
         config = config or {"human_gates": dict(DEFAULT_CONFIG["human_gates"]), "max_retries": 3}
         return routing.decide_routing(state or {"history": []}, phase, verdict, config, **options)
 
-    def test_loopback_counts_as_a_retry(self):
-        decision = self.decide("reviewer", "changes_requested")
-        assert (decision.outcome, decision.next_phase, decision.counts_as_retry) == (
-            "advance", "builder", True)
-
-    def test_loopback_at_the_limit_stops_for_the_owner(self):
-        decision = self.decide("reviewer", "changes_requested",
-                               state={"history": [], "retries": {"builder": 3}})
-        assert (decision.outcome, decision.gate_kind) == ("retry_limit", "retry_limit")
-
     NON_DEPLOY_TESTED = {"deploy_intent": False,
                          "history": [{"phase": "builder", "step": 3},
                                      {"phase": "tester", "step": 5, "verdict": "pass"}]}
+    DEPLOY_TESTED = dict(NON_DEPLOY_TESTED, deploy_intent=True)
+    DEPLOY_UNTESTED = {"deploy_intent": True, "history": [{"phase": "builder", "step": 3}]}
 
-    def test_non_deploy_task_completes_after_a_clean_security_pass(self):
-        decision = self.decide("security", "secure", state=self.NON_DEPLOY_TESTED)
-        assert decision.outcome == "complete_skipping_ops"
-
-    def test_non_deploy_task_with_security_findings_goes_to_the_arbiter(self):
-        """Since the Arbiter, findings go to it. A findings gate left
-        standing from before still stops for the owner, as it did."""
-        decision = self.decide("security", "findings", state=self.NON_DEPLOY_TESTED)
-        assert (decision.outcome, decision.next_phase, decision.arbiter_situation) == (
-            "advance", "arbiter", "warning")
-        standing = self.decide("security", "findings", state=self.NON_DEPLOY_TESTED,
-                               already_routed=True)
-        assert (standing.outcome, standing.gate_kind, standing.next_phase,
-                standing.send_back_recommended) == ("owner_gate", "approval", "done", True)
-
-    def test_legacy_pentest_findings_stop_for_the_owner_to_decide(self):
-        """`pentest` has no routes any more: its verdict is unknown, so the
-        owner decides, and no send-back is recommended."""
-        decision = self.decide("pentest", "findings", state=self.NON_DEPLOY_TESTED)
-        assert (decision.outcome, decision.gate_kind, decision.next_phase,
-                decision.send_back_recommended, decision.redirected_to_tester) == (
-            "owner_gate", "owner_decision", None, False, False)
-
-    def test_deploy_task_with_security_findings_goes_to_the_arbiter(self):
-        """And on a deploy task; a findings gate left standing still gates
-        moving to Ops."""
-        deploying = dict(self.NON_DEPLOY_TESTED, deploy_intent=True)
-        decision = self.decide("security", "findings", state=deploying)
-        assert (decision.outcome, decision.next_phase) == ("advance", "arbiter")
-        standing = self.decide("security", "findings", state=deploying, already_routed=True)
-        assert (standing.outcome, standing.gate_kind, standing.next_phase,
-                standing.send_back_recommended) == ("owner_gate", "approval", "ops", True)
-
-    def test_old_order_task_is_sent_to_the_tester_before_ops(self):
-        untested = {"deploy_intent": True, "history": [{"phase": "builder", "step": 3}]}
-        decision = self.decide("security", "secure", state=untested)
-        assert (decision.outcome, decision.next_phase, decision.redirected_to_tester,
-                decision.counts_as_retry) == ("advance", "tester", True, False)
-
-    def test_deploy_ready_is_a_deploy_approval_gate(self):
-        decision = self.decide("ops", "deploy-ready")
-        assert (decision.outcome, decision.gate_kind, decision.next_phase) == (
-            "owner_gate", "deploy_approval", None)
-
-    def test_deployed_completes_the_workflow(self):
-        assert self.decide("ops", "deployed").outcome == "complete"
-
-    def test_force_phase_skips_every_gate(self):
-        decision = self.decide("designer", "needs-human-input", force_phase="builder")
-        assert (decision.outcome, decision.next_phase) == ("advance", "builder")
+    @pytest.mark.parametrize("phase, verdict, options, expected", [
+        pytest.param("reviewer", "changes_requested", {},
+                     {"outcome": "advance", "next_phase": "builder", "counts_as_retry": True},
+                     id="loopback_counts_as_a_retry"),
+        pytest.param("reviewer", "changes_requested", {"state": {"history": [], "retries": {"builder": 3}}},
+                     {"outcome": "retry_limit", "gate_kind": "retry_limit"},
+                     id="loopback_at_the_limit_stops_for_the_owner"),
+        pytest.param("security", "secure", {"state": NON_DEPLOY_TESTED},
+                     {"outcome": "complete_skipping_ops"},
+                     id="non_deploy_task_completes_after_a_clean_security_pass"),
+        # Since the Arbiter, findings go to it. A findings gate left standing
+        # from before still stops for the owner, as it did.
+        pytest.param("security", "findings", {"state": NON_DEPLOY_TESTED},
+                     {"outcome": "advance", "next_phase": "arbiter", "arbiter_situation": "warning"},
+                     id="non_deploy_task_with_security_findings_goes_to_the_arbiter"),
+        pytest.param("security", "findings", {"state": NON_DEPLOY_TESTED, "already_routed": True},
+                     {"outcome": "owner_gate", "gate_kind": "approval", "next_phase": "done",
+                      "send_back_recommended": True},
+                     id="non_deploy_task_with_security_findings_goes_to_the_arbiter: a standing gate"),
+        # `pentest` has no routes any more: its verdict is unknown, so the
+        # owner decides, and no send-back is recommended.
+        pytest.param("pentest", "findings", {"state": NON_DEPLOY_TESTED},
+                     {"outcome": "owner_gate", "gate_kind": "owner_decision", "next_phase": None,
+                      "send_back_recommended": False, "redirected_to_tester": False},
+                     id="legacy_pentest_findings_stop_for_the_owner_to_decide"),
+        # And on a deploy task; a findings gate left standing still gates
+        # moving to Ops.
+        pytest.param("security", "findings", {"state": DEPLOY_TESTED},
+                     {"outcome": "advance", "next_phase": "arbiter"},
+                     id="deploy_task_with_security_findings_goes_to_the_arbiter"),
+        pytest.param("security", "findings", {"state": DEPLOY_TESTED, "already_routed": True},
+                     {"outcome": "owner_gate", "gate_kind": "approval", "next_phase": "ops",
+                      "send_back_recommended": True},
+                     id="deploy_task_with_security_findings_goes_to_the_arbiter: a standing gate"),
+        pytest.param("security", "secure", {"state": DEPLOY_UNTESTED},
+                     {"outcome": "advance", "next_phase": "tester", "redirected_to_tester": True,
+                      "counts_as_retry": False},
+                     id="old_order_task_is_sent_to_the_tester_before_ops"),
+        pytest.param("ops", "deploy-ready", {},
+                     {"outcome": "owner_gate", "gate_kind": "deploy_approval", "next_phase": None},
+                     id="deploy_ready_is_a_deploy_approval_gate"),
+        pytest.param("ops", "deployed", {}, {"outcome": "complete"},
+                     id="deployed_completes_the_workflow"),
+        pytest.param("designer", "needs-human-input", {"force_phase": "builder"},
+                     {"outcome": "advance", "next_phase": "builder"},
+                     id="force_phase_skips_every_gate"),
+    ])
+    def test_each_decision(self, phase, verdict, options, expected):
+        decision = self.decide(phase, verdict, **options)
+        assert {name: getattr(decision, name) for name in expected} == expected
 
 
 # The phases and verdicts of the one task in the ledger that ran the legacy

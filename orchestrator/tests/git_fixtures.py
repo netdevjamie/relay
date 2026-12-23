@@ -1,14 +1,18 @@
 """Small git repos for tests of Relay's own test run: a repo on `main`
-with a profile, and helpers to change its profile and commit."""
+with a profile, helpers to change its profile and commit, and a temp
+folder of the test's own in which to look for the scratch checkouts a
+test run leaves."""
 
 import json
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
 
 import base_trust
 import run_state
+import scratch_checkout
 import settings
 
 
@@ -122,3 +126,37 @@ def cases_repo(tmp_path) -> Path:
     write_cases(path, "test_a", {"test_one": "pass", "test_two": "pass", "test_three": "pass"})
     commit_all(path, "start")
     return path
+
+
+def own_temp_folder(tmp_path: Path, monkeypatch) -> Path:
+    """A temp folder of the test's own, so other runs' scratch folders do not count."""
+    folder = tmp_path / "temp"
+    monkeypatch.setenv("TMPDIR", str(folder))
+    folder.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    return folder
+
+
+def scratch_folders_in(folder: Path) -> list[Path]:
+    return [entry for entry in folder.iterdir()
+            if entry.name.startswith(scratch_checkout.FOLDER_PREFIX)]
+
+
+def add_packed_ref(repo: Path, ref_line: bytes) -> None:
+    """Write `ref_line` (`<id> <full ref name>`) into the repo's packed
+    refs, as a host that keeps refs on a case-sensitive disk holds them:
+    there `refs/heads/MAIN` and `refs/heads/main` are two refs. Every ref
+    is packed first, so the file is the repo's whole ref store. Git reads
+    the file as sorted by ref name, so it is kept that way."""
+    git(repo, "pack-refs", "--all")
+    packed = repo / ".git" / "packed-refs"
+    lines = packed.read_bytes().splitlines()
+    header = [line for line in lines if line.startswith(b"#")]
+    refs = sorted([line for line in lines if not line.startswith(b"#")] + [ref_line],
+                  key=lambda line: line.split(b" ", 1)[1])
+    packed.write_bytes(b"\n".join(header + refs) + b"\n")
+
+
+def disk_ignores_case(folder: Path) -> bool:
+    (folder / "case-probe").write_text("")
+    return (folder / "CASE-PROBE").exists()

@@ -28,7 +28,7 @@ import recorded_runs
 import routing
 import run_state
 import settings
-from tests.test_send_back import UP_TO_REVIEW, config, finish_step, task_at  # noqa: F401  (config is a fixture)
+from tests.walk_fixtures import UP_TO_REVIEW, config, finish_step, task_at  # noqa: F401  (config is a fixture)
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "recorded_runs"
 PAYLOADS = json.loads((FIXTURES / "ledger_payloads.json").read_text())

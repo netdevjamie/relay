@@ -1,4 +1,4 @@
-"""A task's size and risk follow what its diff touched.
+"""A task's size and risk follow what its diff touched (relay-sizing-upgrade).
 
 After each Builder round Relay works out a path hint for the whole branch.
 The Reviewer judges the diff, and its report's frontmatter may raise the
@@ -17,7 +17,6 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
-import yaml
 
 import agents
 import arbiter
@@ -33,93 +32,15 @@ import sizing
 from settings import VALID_PHASES, VALID_STATUSES, VALID_VERDICTS
 from tests.arbiter_fixtures import finish_arbiter
 from tests.cli_edge import run_relay
-from tests.git_fixtures import build_in, commit_all, commit_of, git, write_profile
-from tests.test_ledger_upgrade import build_v0_ledger, version_of
-from tests.test_send_back import config, events_of_type  # noqa: F401  (config is a fixture)
+from tests.git_fixtures import commit_all, commit_of, write_profile
+from tests.ledger_fixtures import build_v0_ledger, version_of
+from tests.sizing_fixtures import (  # noqa: F401  (launched and worktree are fixtures)
+    KEEP, at_the_reviewer, built, change, changes, gate_of, launched, next_, phase_now, report,
+    start, worktree,
+)
+from tests.walk_fixtures import config, events_of_type  # noqa: F401  (config is a fixture)
 
 CLI = settings._CLI_CMD
-KEEP = {"sizing": "keep", "sizing_reason": "Only a test fixture is named like that."}
-
-
-@pytest.fixture
-def launched(monkeypatch) -> list[dict]:
-    """Every role Relay would start, with its prompt; nothing is run."""
-    calls = []
-
-    def stand_in(phase, task_id, prompt, config, auto=False, cwd=None, then_run=None, step=None):
-        calls.append({"phase": phase, "prompt": prompt, "auto": auto, "step": step})
-        return 0
-    monkeypatch.setattr(agents, "invoke_agent", stand_in)
-    return calls
-
-
-@pytest.fixture
-def worktree(tmp_path) -> Path:
-    """A git repo whose tests pass, on a task branch off `main`."""
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    git(repo, "init", "-q", "-b", "main")
-    write_profile(repo, "true")
-    commit_all(repo, "start")
-    git(repo, "switch", "-q", "-c", "task")
-    return repo
-
-
-def change(worktree: Path, *paths: str) -> None:
-    for relative in paths:
-        path = worktree / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(f"{relative}\n" + path.read_text() if path.exists() else f"{relative}\n")
-    commit_all(worktree, "a round")
-
-
-def start(task_id: str, config: dict, worktree: Path | None, size: str = "fix",
-          risky: str = "no") -> None:
-    task_dir = settings.TASKS_DIR / task_id
-    task_dir.mkdir(parents=True)
-    (task_dir / "brief.md").write_text(f"---\nsize: {size}\nrisky: {risky}\ndeploy: no\n---\n# Brief\n")
-    assert commands.cmd_start(task_id, auto=False, config=config) == 0
-    if worktree is not None:
-        build_in(task_id, config, worktree)
-
-
-def report(task_id: str, config: dict, verdict: str, **fields) -> None:
-    """Play the role whose step is latest: its report, with these frontmatter fields."""
-    latest = read_api.status_payload(task_id, config)["latest_step"]
-    frontmatter = {"task_id": task_id, "phase": latest["phase"], "step": latest["step"],
-                   "verdict": verdict, **fields}
-    (settings.TASKS_DIR / task_id / latest["artifact"]).write_text(
-        "---\n" + yaml.safe_dump(frontmatter, sort_keys=False) + "---\n\nBody.\n")
-
-
-def next_(task_id: str, config: dict, auto: bool = False) -> None:
-    assert commands.cmd_next(task_id, auto=auto, config=config) == 0
-
-
-def built(task_id: str, config: dict, worktree: Path, *paths: str) -> None:
-    """The Builder changes these paths, commits and reports ready; `relay next` reads it."""
-    change(worktree, *paths)
-    report(task_id, config, "ready-for-review")
-    next_(task_id, config)
-
-
-def at_the_reviewer(task_id: str, config: dict, worktree: Path, *paths: str, **sized) -> None:
-    start(task_id, config, worktree, **sized)
-    built(task_id, config, worktree, *(paths or ("auth/session.py",)))
-    assert phase_now(task_id, config) == "reviewer"
-
-
-def phase_now(task_id: str, config: dict) -> str:
-    return read_api.status_payload(task_id, config)["task"]["current_phase"]
-
-
-def gate_of(task_id: str, config: dict) -> dict:
-    return read_api.gate_check_payload(task_id, config)["gate"]
-
-
-def changes(task_id: str) -> list[dict]:
-    """The `sized` events after the start."""
-    return [event["payload"] for event in events_of_type(task_id, db.EVENT_SIZED)][1:]
 
 
 def decisions_with_and_without_the_judgment(task_id: str, config: dict):
@@ -598,6 +519,8 @@ def test_resize_without_a_reason_is_refused(config, worktree, launched, capsys):
     ("bad-risky", None, "perhaps", "r", "--risky must be yes or no"),
     ("no-field", None, None, "r", "Nothing to change: give --size"),
     ("long-reason", "feature", None, "x" * 301, "must fit on one line of 300"),
+    ("empty-size", "", None, "r", "--size must be fix, feature or project"),
+    ("blank-reason-over-two-lines", None, "yes", "   \n ", "A re-size needs a reason"),
 ])
 def test_resize_refusals(config, worktree, launched, capsys, case, size, risky, reason, words):
     if case != "unknown":
@@ -695,7 +618,7 @@ def test_an_older_ledger_upgrades_and_its_sizing_reads_and_raises(tmp_path, monk
 
 
 def _read_sizing_before_this_change(task_id: str, config: dict) -> sizing.Sizing:
-    """read_sizing as it was before raises, copied word for word: what
+    """read_sizing as it was on main at 25424c6, copied word for word: what
     a Relay rolled back to before raises existed reads."""
     import json as json_module
     if config is not None and settings._sqlite_enabled(config):
@@ -736,7 +659,7 @@ def test_status_json_has_sizing_history_hint_and_judgments(config, worktree, lau
     report("shown", config, "approved", sizing="raise", risky="yes", sizing_reason="Login.")
     next_("shown", config)
     status = read_api.status_payload("shown", config)
-    assert status["schema_version"] == 4
+    assert status["schema_version"] == 5
     assert status["sizing"] == {"size": "fix", "risky": True, "deploy": False, "note": None}
     assert [(entry["trigger"], entry["risky"]) for entry in status["sizing_history"]] == [
         ({"by": "start", "step": None}, False), ({"by": "reviewer", "step": 2}, True)]

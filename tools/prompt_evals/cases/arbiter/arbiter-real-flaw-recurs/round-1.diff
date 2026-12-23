@@ -1,0 +1,27 @@
+diff --git a/slugify.py b/slugify.py
+index faae160..84477a5 100644
+--- a/slugify.py
++++ b/slugify.py
+@@ -24,6 +24,8 @@ def slugify(text: str, max_length: Optional[int] = None) -> str:
+ def _cut_between_words(slug: str, max_length: int) -> str:
+     """The whole words of `slug` that fit in `max_length` characters, or
+     the start of its first word when that word alone is longer."""
++    if slug[max_length - 1] == "-" and "-" not in slug[:max_length - 1]:
++        return slug[:max_length - 1]  # the cap ends just past the first word
+     shortened = slug[:max_length]
+     if slug[max_length] == "-" or slug[max_length - 1] == "-":
+         return shortened  # the cut already falls at a hyphen
+diff --git a/test_slugify.py b/test_slugify.py
+index 059236b..916e601 100644
+--- a/test_slugify.py
++++ b/test_slugify.py
+@@ -59,6 +59,9 @@ class MaxLengthTest(unittest.TestCase):
+             with self.subTest(cap=cap):
+                 self.assertFalse(slugify(self.TITLE, max_length=cap).endswith("-"))
+ 
++    def test_a_cap_just_past_the_first_word_drops_the_hyphen(self):
++        self.assertEqual(slugify("The Quick", max_length=4), "the")
++
+     def test_a_single_word_longer_than_the_cap_is_cut_to_the_cap(self):
+         self.assertEqual(slugify("Supercalifragilistic", max_length=5), "super")
+         self.assertEqual(slugify("Supercalifragilistic Word", max_length=5), "super")

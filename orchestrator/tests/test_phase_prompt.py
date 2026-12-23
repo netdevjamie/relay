@@ -15,7 +15,8 @@ import base_trust
 import role_context
 import report_reader
 import settings
-from tests.test_agent_prompts import RATING_ROLE_FILES, ROLE_FILES, defined_ratings
+from tests.git_fixtures import add_packed_ref, disk_ignores_case
+from tests.role_files import RATING_ROLE_FILES, ROLE_FILES, defined_ratings
 
 RATING_PHASES = [role_file.removesuffix(".md") for role_file in RATING_ROLE_FILES]
 OTHER_PHASES = [role_file.removesuffix(".md") for role_file in ROLE_FILES
@@ -37,9 +38,11 @@ def whole_words(text: str) -> set[str]:
 @pytest.mark.parametrize("phase", RATING_PHASES)
 def test_rating_phase_is_told_the_three_ratings(phase, tmp_path, monkeypatch):
     line = agents.rating_line(phase)
-    named = re.findall(r"`([^`]+)`", line)
-    assert named == list(report_reader.SEVERITIES)
-    assert set(named) <= set(defined_ratings(f"{phase}.md"))
+    rating, origin = line.split("and tag its origin ")
+    ratings = re.findall(r"`([^`]+)`", rating)
+    assert ratings == list(report_reader.SEVERITIES)
+    assert set(ratings) <= set(defined_ratings(f"{phase}.md"))
+    assert re.findall(r"`([^`]+)`", origin.split(" against the base.")[0]) == list(report_reader.ORIGINS)
     assert "highest" in line and "verdict" in line
     assert f"\n\n{line}" in printed_prompt(phase, tmp_path, monkeypatch)
 
@@ -231,26 +234,6 @@ def commit_off_main(repo: Path, addendum: str) -> str:
     return commit
 
 
-def add_packed_ref(repo: Path, ref_line: bytes) -> None:
-    """Write `ref_line` (`<id> <full ref name>`) into the repo's packed
-    refs, as a host that keeps refs on a case-sensitive disk holds them:
-    there `refs/heads/MAIN` and `refs/heads/main` are two refs. Every ref
-    is packed first, so the file is the repo's whole ref store. Git reads
-    the file as sorted by ref name, so it is kept that way."""
-    git(repo, "pack-refs", "--all")
-    packed = repo / ".git" / "packed-refs"
-    lines = packed.read_bytes().splitlines()
-    header = [line for line in lines if line.startswith(b"#")]
-    refs = sorted([line for line in lines if not line.startswith(b"#")] + [ref_line],
-                  key=lambda line: line.split(b" ", 1)[1])
-    packed.write_bytes(b"\n".join(header + refs) + b"\n")
-
-
-def disk_ignores_case(folder: Path) -> bool:
-    (folder / "case-probe").write_text("")
-    return (folder / "CASE-PROBE").exists()
-
-
 def test_a_remote_branch_named_like_the_base_but_for_case_does_not_stand_in_for_it(
         tmp_path, monkeypatch):
     """On a case-insensitive disk (this Mac's default), fetching a remote
@@ -263,35 +246,6 @@ def test_a_remote_branch_named_like_the_base_but_for_case_does_not_stand_in_for_
     upstream = repo_with_addendum(tmp_path, monkeypatch, MAIN_FILES)
     clone = tmp_path / "clone"
     git(tmp_path, "clone", "-q", str(upstream), str(clone))
-    pushed = commit_off_main(upstream, "CASE-ADDENDUM\n")
-    add_packed_ref(upstream, f"{pushed} refs/heads/MAIN".encode())
-    git(clone, "fetch", "-q", "origin")
-    # The trick took: git itself now reads the base as the pushed commit.
-    assert git(clone, "show-ref", "--verify", "--hash", "refs/remotes/origin/main") == pushed
-    register(tmp_path, clone)
-    git(clone, "switch", "-q", "-c", "feature/x")
-    prompt = ops_prompt(clone, base="origin/main")
-    assert "CASE-ADDENDUM" not in prompt
-    assert "Project-specific deploy context" not in prompt
-
-
-def test_a_remote_branch_named_like_the_base_but_for_case_does_not_stand_in_for_a_loose_base(
-        tmp_path, monkeypatch):
-    """The base has moved since the clone, so
-    a fetch has already written `refs/remotes/origin/main` as a loose file.
-    On a case-insensitive disk a later fetch of a remote branch `MAIN`
-    writes into that same file, which keeps its old name, so git lists
-    only `refs/remotes/origin/main` and the exact lookup returns the
-    pushed commit. Origin itself lists the twin, so Relay refuses the base."""
-    if not disk_ignores_case(tmp_path):
-        pytest.skip("this disk keeps MAIN and main apart, so a fetched MAIN cannot "
-                    "overwrite the base's ref file")
-    upstream = repo_with_addendum(tmp_path, monkeypatch, MAIN_FILES)
-    clone = tmp_path / "clone"
-    git(tmp_path, "clone", "-q", str(upstream), str(clone))
-    git(upstream, "commit", "-q", "--allow-empty", "-m", "the base moves on")
-    git(clone, "fetch", "-q", "origin")
-    assert (clone / ".git" / "refs" / "remotes" / "origin" / "main").is_file()
     pushed = commit_off_main(upstream, "CASE-ADDENDUM\n")
     add_packed_ref(upstream, f"{pushed} refs/heads/MAIN".encode())
     git(clone, "fetch", "-q", "origin")

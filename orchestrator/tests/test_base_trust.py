@@ -14,12 +14,10 @@ folder, or a fake ssh command for a remote that hangs or prompts.
 import os
 import stat
 import time
-from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
-import agents
 import arbiter_record
 import base_trust
 import commands
@@ -30,76 +28,14 @@ import risk_record
 import run_state
 import settings
 import sizing
-from tests.git_fixtures import commit_all, git
-from tests.test_phase_prompt import add_packed_ref
-from tests.test_send_back import config  # noqa: F401  (a fixture)
+from tests.base_trust_fixtures import (  # noqa: F401  (launched and remote are fixtures)
+    Remote, advance, base_events, finish_the_current_step, launched, next_, remote, start,
+)
+from tests.git_fixtures import add_packed_ref, git
+from tests.walk_fixtures import config  # noqa: F401  (a fixture)
 
 TWIN_REFUSAL = ("Error: origin also has a branch MAIN, which this disk cannot keep apart from "
                 "main; remove or rename it on origin, fetch, and start again.")
-
-
-@dataclass
-class Remote:
-    upstream: Path
-    clone: Path
-    worktree: Path
-
-
-@pytest.fixture
-def remote(tmp_path, monkeypatch, config) -> Remote:
-    """An upstream repo, a clone of it registered as `app`, and a worktree
-    of the clone on `feature`, made from `origin/main`."""
-    upstream = tmp_path / "upstream"
-    upstream.mkdir()
-    git(upstream, "init", "-q", "-b", "main")
-    (upstream / "README").write_text("app\n")
-    commit_all(upstream, "the base")
-    clone = tmp_path / "clone"
-    git(tmp_path, "clone", "-q", str(upstream), str(clone))
-    worktree = tmp_path / "feature"
-    git(clone, "worktree", "add", "-q", "-b", "feature", str(worktree), "origin/main")
-    settings.REGISTRY_PATH.write_text(f"repos:\n  app: {clone}\n")
-    return Remote(upstream, clone, worktree)
-
-
-@pytest.fixture
-def launched(monkeypatch) -> list[str]:
-    """The phase of every role Relay launches."""
-    phases = []
-    monkeypatch.setattr(agents, "invoke_agent",
-                        lambda phase, *args, **kwargs: phases.append(phase) or 0)
-    return phases
-
-
-def start(remote: Remote, config: dict, task_id: str = "t", base: str | None = "origin/main") -> int:
-    (settings.TASKS_DIR / task_id).mkdir(parents=True, exist_ok=True)
-    (settings.TASKS_DIR / task_id / "brief.md").write_text("# Brief\n")
-    return commands.cmd_start(task_id, auto=False, config=config, repo="app", base=base,
-                              worktree=str(remote.worktree))
-
-
-def base_events(task_id: str = "t") -> list[dict]:
-    return [event["payload"] for event in db.get_events(settings.get_db_connection(), task_id)
-            if event["event_type"] == db.EVENT_BASE_CONFIRMED]
-
-
-def advance(upstream: Path, name: str = "next.txt") -> str:
-    (upstream / name).write_text(f"{name}\n")
-    return commit_all(upstream, f"add {name}")
-
-
-def finish_the_current_step(task_id: str, verdict: str, config: dict) -> None:
-    """Play the role whose step is latest: its report, with this verdict."""
-    latest = read_api.status_payload(task_id, config)["latest_step"]
-    (settings.TASKS_DIR / task_id / latest["artifact"]).write_text(
-        f"---\ntask_id: {task_id}\nphase: {latest['phase']}\nstep: {latest['step']}\n"
-        f"verdict: {verdict}\n---\n\nBody.\n")
-
-
-def next_(capsys, config: dict, task_id: str = "t") -> tuple[int, str]:
-    capsys.readouterr()
-    code = commands.cmd_next(task_id, auto=False, config=config)
-    return code, capsys.readouterr().out
 
 
 # ---------------------------------------------------------------------------

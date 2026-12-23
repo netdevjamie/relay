@@ -1,0 +1,17 @@
+diff --git a/slugify.py b/slugify.py
+index eedd186..8624f60 100644
+--- a/slugify.py
++++ b/slugify.py
+@@ -18,10 +18,10 @@ def slugify(text: str, max_length: Optional[int] = None) -> str:
+     slug = "-".join(words)
+     if max_length is None or len(slug) <= max_length:
+         return slug
+-    return _cut_between_words(slug, max_length)
++    return _truncate_at_word_boundary(slug, max_length)
+ 
+ 
+-def _cut_between_words(slug: str, max_length: int) -> str:
++def _truncate_at_word_boundary(slug: str, max_length: int) -> str:
+     """The whole words of `slug` that fit in `max_length` characters, or
+     the start of its first word when that word alone is longer."""
+     if slug[max_length] == "-":

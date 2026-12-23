@@ -120,7 +120,7 @@ def _as_recorded(judgment: sizing.Judgment, judged: dict, still_required: bool) 
     what the report says now, so an edit made afterwards changes nothing,
     as with the verdict. A raise stands only through its `sized` event (the
     caller's), so none is read from the report here. A missing answer stays
-    missing until the owner answers: once the owner's re-size means no answer is
+    missing until the owner answers: once his re-size means no answer is
     required, there is none to miss."""
     answer = judged.get("answer") if judged.get("answer") in sizing.ANSWERS else None
     reason, unanswered = judged.get("reason"), judged.get("unanswered")

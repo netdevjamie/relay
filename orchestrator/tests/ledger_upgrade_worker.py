@@ -1,5 +1,5 @@
 """One of the two processes in test_ledger_upgrade.py's race: it adds a
-throwaway upgrade step 2 (one row into a probe table), waits until the
+throwaway upgrade step 3 (one row into a probe table), waits until the
 barrier file exists, then opens the ledger for writing.
 
     python3 ledger_upgrade_worker.py <ledger> <barrier>
@@ -20,12 +20,12 @@ from settings import VALID_PHASES, VALID_STATUSES, VALID_VERDICTS
 
 def _add_a_probe_row(conn) -> None:
     conn.execute("CREATE TABLE IF NOT EXISTS upgrade_probe (applied INTEGER)")
-    conn.execute("INSERT INTO upgrade_probe VALUES (2)")
+    conn.execute("INSERT INTO upgrade_probe VALUES (3)")
 
 
 def main(ledger: Path, barrier: Path) -> int:
     db.configure(VALID_PHASES, VALID_VERDICTS, VALID_STATUSES)
-    db._UPGRADES.append(db.Upgrade(2, _add_a_probe_row, readable_before=True))
+    db._UPGRADES.append(db.Upgrade(3, _add_a_probe_row, readable_before=True))
     deadline = time.monotonic() + 30
     while not barrier.exists():
         if time.monotonic() > deadline:

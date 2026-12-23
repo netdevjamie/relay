@@ -1,5 +1,6 @@
-"""What Relay lifts out of a role's report as written, for the gate card:
-the summary line for the owner, the rated findings table and Security's
+"""What Relay lifts out of a role's report as written, for the gate card
+and for routing: the summary line for the owner, the rated findings table
+(with each finding's origin, where the role tagged one) and Security's
 capped-verdict line.
 
 The strings below are the contract between the Reviewer, Tester and Security
@@ -21,6 +22,13 @@ NO_FINDINGS_LINE = "None."
 SEVERITIES = ("high", "medium", "low")   # highest first
 SEVERITY_COLUMN = "severity"
 RATED_ROW_CELLS = 4   # number, severity, finding, place
+# A tagged row: number, severity, origin, finding, place. The origin says
+# whether this change brought the finding or it was already on the base.
+RATED_ROW_CELLS_WITH_ORIGIN = 5
+ORIGIN_INTRODUCED = "introduced"
+ORIGIN_PRE_EXISTING = "pre-existing"
+ORIGIN_UNCERTAIN = "uncertain"
+ORIGINS = (ORIGIN_INTRODUCED, ORIGIN_PRE_EXISTING, ORIGIN_UNCERTAIN)
 
 # The most of a report file Relay reads. A larger one is not read at all.
 MAX_REPORT_BYTES = 1024 * 1024
@@ -189,13 +197,27 @@ def _is_header_row(cells: list[str]) -> bool:
 
 
 def _rated_finding(cells: list[str]) -> dict | None:
-    if len(cells) != RATED_ROW_CELLS:
+    """One row as a finding, or None when it breaks the format. A 4-cell
+    row has no origin and its finding carries no `origin` key. A 5-cell
+    row's origin must be exactly one of ORIGINS (letter case and spaces
+    aside): an empty cell, two words or marked-up text make it unreadable."""
+    origin = None
+    if len(cells) == RATED_ROW_CELLS:
+        number, severity, statement, place = cells
+    elif len(cells) == RATED_ROW_CELLS_WITH_ORIGIN:
+        number, severity, origin, statement, place = cells
+        origin = origin.strip().casefold()
+        if origin not in ORIGINS:
+            return None
+    else:
         return None
-    number, severity, statement, place = cells
     if not _FINDING_NUMBER.match(number) or severity.lower() not in SEVERITIES or not statement:
         return None
-    return {"number": number, "severity": severity.lower(), "statement": statement,
-            "place": place}
+    finding = {"number": number, "severity": severity.lower(), "statement": statement,
+               "place": place}
+    if origin is not None:
+        finding["origin"] = origin
+    return finding
 
 
 def find_sections(report: dict, names: list[str]) -> dict[str, dict | None]:

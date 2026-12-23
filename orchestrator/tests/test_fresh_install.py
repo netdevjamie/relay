@@ -1,7 +1,8 @@
 """A fresh install keeps its tasks in the SQLite ledger from the first task.
 
-setup.sh copies config.example.yaml to the install's config.yaml when the
-install has none, so the example decides the backend of every new install.
+The installer (orchestrator/install.py, which setup.sh runs) writes
+config.example.yaml to the shared RELAY_HOME/config.yaml when the install
+has no config, so the example decides the backend of every new install.
 An install that already has a config.yaml keeps it, and Relay's own
 default stays the files backend, so upgrading never moves an existing
 install to another backend.
@@ -13,7 +14,6 @@ written.
 """
 
 import os
-import shutil
 import sqlite3
 import subprocess
 import sys
@@ -21,14 +21,12 @@ from pathlib import Path
 
 import db
 import evidence
+import install
 import settings
 from tests.git_fixtures import commit_all, git, write_profile
 
 ORCHESTRATOR = Path(__file__).resolve().parents[1]
 EXAMPLE_CONFIG = ORCHESTRATOR / "config.example.yaml"
-SETUP_SCRIPT = ORCHESTRATOR.parent / "setup.sh"
-SETUP_COPIES_THE_EXAMPLE = (
-    'cp "${SCRIPT_DIR}/orchestrator/config.example.yaml" "${RELAY_HOME}/orchestrator/config.yaml"')
 TASK_ID = "first-task"
 
 
@@ -39,7 +37,7 @@ def test_the_example_config_keeps_tasks_in_the_sqlite_ledger(monkeypatch):
 
 def test_an_install_whose_config_names_no_backend_stays_on_the_files_backend(tmp_path, monkeypatch):
     """Every install made from the example before it named a backend has a
-    config.yaml without the key. setup.sh never replaces that file, so
+    config.yaml without the key. An install never replaces that file, so
     Relay's own default is what keeps such an install on files."""
     older_config = tmp_path / "config.yaml"
     older_config.write_text("max_retries: 3\nauto_invoke: false\n")
@@ -47,16 +45,43 @@ def test_an_install_whose_config_names_no_backend_stays_on_the_files_backend(tmp
     assert settings.load_config()["persistence_backend"] == "files"
 
 
+def test_new_code_on_a_home_not_moved_yet_reads_the_config_at_the_old_path(tmp_path, monkeypatch):
+    """Before the first versioned install moves it, the config is
+    RELAY_HOME/orchestrator/config.yaml; new code run against such a home
+    must not fall back to the defaults (the files backend)."""
+    legacy = tmp_path / "orchestrator" / "config.yaml"
+    legacy.parent.mkdir()
+    legacy.write_text("persistence_backend: sqlite\n")
+    monkeypatch.setattr(settings, "CONFIG_PATH", tmp_path / "config.yaml")
+    monkeypatch.setattr(settings, "LEGACY_CONFIG_PATH", legacy)
+    assert settings.load_config()["persistence_backend"] == "sqlite"
+    (tmp_path / "config.yaml").write_text("persistence_backend: files\n")
+    assert settings.load_config()["persistence_backend"] == "files", "the shared config must win"
+
+
 def fresh_install(relay_home: Path) -> None:
-    """What setup.sh leaves that the commands read: the config copied from
-    the example (setup.sh step 3), an empty registry (step 9) and the task
-    folder (step 1)."""
-    assert SETUP_COPIES_THE_EXAMPLE in SETUP_SCRIPT.read_text(), \
-        "setup.sh no longer makes config.yaml from the example; this walk copies it as setup.sh did"
-    (relay_home / "orchestrator").mkdir(parents=True)
-    shutil.copy(EXAMPLE_CONFIG, relay_home / "orchestrator" / "config.yaml")
-    (relay_home / "registry.yaml").write_text("repos: {}\n")
+    """What an install leaves that the commands read: the shared config and
+    the empty registry, made by the installer's own step for a home that
+    has neither, and the task folder."""
+    relay_home.mkdir(parents=True)
+    install.make_shared_files_if_missing(ORCHESTRATOR.parent, relay_home, out=lambda line: None)
+    assert (relay_home / "config.yaml").read_bytes() == EXAMPLE_CONFIG.read_bytes(), \
+        "the installer no longer makes config.yaml from the example"
+    assert (relay_home / "registry.yaml").read_text() == "repos: {}\n"
     (relay_home / "tasks").mkdir()
+
+
+def test_an_install_never_replaces_a_config_or_registry_it_finds(tmp_path):
+    (tmp_path / "config.yaml").write_text("max_retries: 3\n")
+    (tmp_path / "orchestrator").mkdir()
+    (tmp_path / "registry.yaml").write_text("repos: {a: /a}\n")
+    install.make_shared_files_if_missing(ORCHESTRATOR.parent, tmp_path, out=lambda line: None)
+    assert (tmp_path / "config.yaml").read_text() == "max_retries: 3\n"
+    assert (tmp_path / "registry.yaml").read_text() == "repos: {a: /a}\n"
+    (tmp_path / "config.yaml").unlink()
+    (tmp_path / "orchestrator" / "config.yaml").write_text("max_retries: 4\n")
+    install.make_shared_files_if_missing(ORCHESTRATOR.parent, tmp_path, out=lambda line: None)
+    assert not (tmp_path / "config.yaml").exists(), "a config at the old path was shadowed by the example"
 
 
 def relay(home: Path, relay_home: Path, cwd: Path, *arguments: str) -> subprocess.CompletedProcess:

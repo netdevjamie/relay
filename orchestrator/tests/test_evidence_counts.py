@@ -20,8 +20,9 @@ import recorded_runs
 import run_state
 import settings
 from tests.git_fixtures import CASE_RUNNER, cases_repo, commit_all, commit_of, git, repo, write_cases, write_profile  # noqa: F401  (fixtures)
-from tests.test_evidence import UP_TO_BUILD, current, task_in_repo
-from tests.test_send_back import config, events_of_type, finish_step  # noqa: F401  (config is a fixture)
+from tests.walk_fixtures import (  # noqa: F401  (config is a fixture)
+    UP_TO_BUILD, config, current, events_of_type, finish_step, task_in_repo,
+)
 
 EMPTY_REPORT = "mkdir -p reports && echo '<testsuite tests=\"0\" failures=\"0\" errors=\"0\" skipped=\"0\"/>' > reports/junit.xml"
 

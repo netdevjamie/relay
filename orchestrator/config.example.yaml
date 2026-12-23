@@ -13,7 +13,16 @@ persistence_backend: sqlite
 # (a Reviewer's changes requested, a failed test run) before it stops and asks.
 # A round you choose, with `relay send-back` or `relay override`, is not
 # counted and starts that phase's count again.
-max_retries: 3
+max_retries: 2
+
+# Review loops on one plan before calling the Arbiter (default 2 when unset).
+# Set to 1 for one automatic fix round on highs before Arbiter/owner decides.
+review_loops_before_arbiter: 1
+
+# Which warning verdicts invoke the Arbiter:
+#   all           - reviewer approved_with_warnings, tester pass_with_concerns, security findings
+#   security_only - only security findings; reviewer/tester warnings advance unless gated below
+arbiter_on_warnings: security_only
 
 # How long Relay lets a repo's test command run before stopping it and
 # counting the run as failed (seconds).
@@ -40,9 +49,20 @@ model: null
 # own default).
 # effort: high
 
+# Auto-compact context threshold (1 to 100) passed to Claude Code as
+# CLAUDE_AUTOCOMPACT_PCT_OVERRIDE under --auto (null = Claude's default).
+# Set e.g. 60 so long role passes compact earlier and burn fewer tokens.
+# autocompact_pct: 60
+
 # How long a role may run before Relay stops it, with every process it
 # started, and stops the task for you (seconds). Counts time the Mac is awake.
 agent_timeout_seconds: 7200
+
+# Under --auto, a risky task runs Security at the same time as the Reviewer,
+# on the Builder's commit, and reads its report once the Reviewer passes.
+# Set to false to run them one after the other. A task that is not risky has
+# no Security step either way. Needs the sqlite backend.
+# parallel_gates: true
 
 # Per-role settings. Each is optional; an unset one falls back to the global
 # value above, and then to the default. Every role's permission mode
@@ -60,11 +80,10 @@ agent_timeout_seconds: 7200
 
 # Human approval gates. Set one to false to go on without stopping there.
 # after_designer (approve the brief) is on unless set to false here.
-# Warning verdicts (approved_with_warnings, pass_with_concerns, findings)
-# go to the Arbiter, not to a gate; the last two keys below are accepted
-# and not read.
+# reviewer_approved_with_warnings and tester_pass_with_concerns apply when
+# arbiter_on_warnings is security_only.
 human_gates:
   # Approve the architect's plan before building
   after_architect: true
-  reviewer_approved_with_warnings: true
-  tester_pass_with_concerns: true
+  reviewer_approved_with_warnings: false
+  tester_pass_with_concerns: false

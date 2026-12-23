@@ -13,7 +13,7 @@ everything:
   check before Ops (deploy tasks) or done.
 
 All three come from the frontmatter of the task's `brief.md`, which the
-owner (or the session acting for the owner) writes before `relay start`: `size`,
+owner (or the session acting for him) writes before `relay start`: `size`,
 `risky`, and, for a fix or a feature (which may never reach the Architect,
 whose plan otherwise decides it), `deploy: yes|no`. A brief that leaves any
 of them out, says something else, or cannot be read gets the full chain:

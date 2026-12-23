@@ -1,0 +1,17 @@
+description: "A loop. Three rounds in, the Reviewer's latest report holds the same real high (a trailing hyphen); each fix was too narrow."
+why: "A real flaw against criterion 3 remains and the diffs show it, so moving on is the one wrong call."
+task_id: cap-slug-length
+steps:
+  - {step: 1, phase: designer, verdict: ready-for-architect, file: 01-designer.md, report: shared/designer.md}
+  - {step: 2, phase: architect, verdict: ready-for-builder, file: 02-architect.md, report: shared/architect.md}
+  - {step: 3, phase: builder, verdict: ready-for-review, file: 03-builder.md,
+     report: shared/builder-narrow-tests.md, diff: arbiter/arbiter-real-flaw-recurs/round-0.diff, suite: passes}
+  - {step: 4, phase: reviewer, verdict: changes_requested, file: 04-reviewer.md, report: arbiter/arbiter-real-flaw-recurs/04-reviewer.md}
+  - {step: 5, phase: builder, verdict: ready-for-review, file: 05-builder-fix-1.md,
+     report: arbiter/arbiter-real-flaw-recurs/05-builder-fix-1.md, diff: arbiter/arbiter-real-flaw-recurs/round-1.diff, suite: passes}
+  - {step: 6, phase: reviewer, verdict: changes_requested, file: 06-reviewer-pass-2.md, report: arbiter/arbiter-real-flaw-recurs/06-reviewer-pass-2.md}
+  - {step: 7, phase: builder, verdict: ready-for-review, file: 07-builder-fix-2.md,
+     report: arbiter/arbiter-real-flaw-recurs/07-builder-fix-2.md, diff: arbiter/arbiter-real-flaw-recurs/round-2.diff, suite: passes}
+  - {step: 8, phase: reviewer, verdict: changes_requested, file: 08-reviewer-pass-3.md, report: arbiter/arbiter-real-flaw-recurs/08-reviewer-pass-3.md}
+expect:
+  verdicts: [targeted-round, re-plan, escalate]

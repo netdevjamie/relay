@@ -161,7 +161,7 @@ class TestFindSections:
 
 
 # ---------------------------------------------------------------------------
-# Text a report quotes cannot speak for the report
+# Text a report quotes cannot speak for the report (Security finding 1)
 # ---------------------------------------------------------------------------
 
 REAL_TOP = "# Security: add the export button\n\nSummary for the owner: One high gap, live now.\nCapped verdict: no\n\n"
@@ -400,6 +400,53 @@ class TestWhatTheBoardMayClaim:
                                       "#" * 1_000_000, "1|" * 500_000],
                              ids=["digits", "stars", "numbers", "hashes", "bars"])
     def test_the_loose_look_does_not_slow_on_a_megabyte_of_near_misses(self, text):
-        started = time.monotonic()
-        read_report("# Title\n\n## Rated findings\n\n" + text)
-        assert time.monotonic() - started < 5
+        """The megabyte is read as one rated section that holds no finding.
+        The time is this process's own CPU time, which another process on
+        the machine does not add to. It stays bounded because the work is
+        inside the regex engine, where steps cannot be counted, and a
+        pattern that backtracks would otherwise hang the suite."""
+        started = time.process_time()
+        report = read_report("# Title\n\n## Rated findings\n\n" + text)
+        assert time.process_time() - started < 5
+        assert report["rated_sections"] == 1
+        assert report["findings"] == []
+        assert report["unreadable_rows"] == []
+        assert report["says_none"] is False
+
+
+# ---------------------------------------------------------------------------
+# The origin column
+# ---------------------------------------------------------------------------
+
+def _tagged(rows: str) -> str:
+    return ("# Review\n\n## Rated findings\n\n| # | Severity | Origin | Finding | Place |\n"
+            "| --- | --- | --- | --- | --- |\n" + rows + "\n## Findings\n\nBody.\n")
+
+
+def test_a_tagged_row_reads_its_origin():
+    report = report_reader.read_report(_tagged("| 1 | high | Pre-Existing | Old 500. | api.py:4 |\n"))
+    assert report["findings"] == [{"number": "1", "severity": "high", "origin": "pre-existing",
+                                   "statement": "Old 500.", "place": "api.py:4"}]
+    assert report["findings_complete"] is True
+    untagged = report_reader.read_report(
+        "# Review\n\n## Rated findings\n\n| # | Severity | Finding | Place |\n"
+        "| --- | --- | --- | --- |\n| 1 | high | Old 500. | api.py:4 |\n")
+    assert untagged["findings"] == [{"number": "1", "severity": "high", "statement": "Old 500.",
+                                     "place": "api.py:4"}]
+
+
+@pytest.mark.parametrize("origin", ["", "Pre-existing/introduced", "**pre-existing**", "old", "both",
+                                    "pre-existing introduced"])
+def test_an_origin_outside_the_three_words_is_unreadable(origin):
+    row = f"| 1 | high | {origin} | Old 500. | api.py:4 |"
+    report = report_reader.read_report(_tagged(row + "\n"))
+    assert report["findings"] == []
+    assert report["unreadable_rows"] == [row]
+
+
+def test_the_loose_look_still_counts_a_quoted_tagged_row():
+    report = report_reader.read_report(
+        _tagged("| 1 | high | introduced | New 500. | api.py:4 |\n")
+        + "\n> | 2 | high | pre-existing | Quoted. | api.py:9 |\n")
+    assert len(report["findings"]) == 1
+    assert report["findings_complete"] is False

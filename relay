@@ -1,15 +1,29 @@
 #!/usr/bin/env bash
-# Relay: runs a task through a chain of role agents, with gates for the owner.
-# Usage: relay start my-task --repo example-api
+# Relay: a multi-agent workflow orchestrator.
+# Usage: relay start my-task --repo your-project
 #        relay next my-task
 #        relay list
+#
+# Runs the code of the folder this script is really in. Installed, that is
+# one version folder: ~/.local/bin/relay links to ~/Projects/.relay/relay,
+# which links to current/relay, and `current` names the live version. The
+# links are followed here once, to a real folder, so this process imports
+# only that version's files even if an install switches `current` while it
+# runs. In a checkout it runs the checkout's own code.
 
-RELAY_HOME="${RELAY_HOME:-$HOME/Projects/.relay}"
-export RELAY_HOME
-VENV="${RELAY_HOME}/orchestrator/.venv/bin/python3"
+path="${BASH_SOURCE[0]}"
+while [ -L "$path" ]; do
+    target="$(readlink "$path")"
+    case "$target" in
+        /*) path="$target" ;;
+        *) path="$(dirname "$path")/$target" ;;
+    esac
+done
+VERSION_DIR="$(cd -P "$(dirname "$path")" && pwd)" || exit 1
+VENV_PYTHON="${VERSION_DIR}/orchestrator/.venv/bin/python3"
 
-if [ -x "$VENV" ]; then
-    exec "$VENV" "${RELAY_HOME}/orchestrator/relay.py" "$@"
+if [ -x "$VENV_PYTHON" ]; then
+    exec "$VENV_PYTHON" "${VERSION_DIR}/orchestrator/relay.py" "$@"
 else
-    exec python3 "${RELAY_HOME}/orchestrator/relay.py" "$@"
+    exec python3 "${VERSION_DIR}/orchestrator/relay.py" "$@"
 fi

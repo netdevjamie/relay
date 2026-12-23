@@ -614,13 +614,16 @@ def import_task(conn: sqlite3.Connection, task_id: str, task_dir: Path,
         if step is not None and ts:
             step_timestamps[step] = ts  # last entry for a duplicated step wins
 
-    # Task-row creation and every other write this import performs (the
-    # UPDATE, steps, migration_override events, historical events,
-    # nonstandard-field event) happen in ONE transaction via
-    # _insert_task_row(), not by calling the self-committing create_task().
-    # A task row committed on its own would be left orphaned by a failure
-    # later in the import, with no steps or events, and task_exists() would
-    # then refuse every retry. A single transaction means
+    # M1 fix: task-row creation and every other write this import performs
+    # (the UPDATE, steps, migration_override events, historical events,
+    # nonstandard-field event) now happen in ONE transaction via
+    # _insert_task_row() -- not by calling the self-committing
+    # create_task(). Previously create_task() committed the task row on
+    # its own, separately from this function's own `with conn:` block
+    # below; a failure anywhere in that second block (or a bug in
+    # _import_historical_events/_import_nonstandard_fields) left an
+    # orphaned tasks row behind with no steps/events, and task_exists()
+    # would then permanently refuse any retry. A single transaction means
     # any failure below rolls back the task-row insert too, so a retry of
     # import_task() after a failure is always possible without manual
     # cleanup.
