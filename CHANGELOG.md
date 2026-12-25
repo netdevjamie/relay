@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.3.0
+
+### Added
+
+- **A dashboard.** `relay dashboard` opens every project and task in your browser: what needs you, what is stuck and why, what each role claimed beside what Relay saw. Decide, leave notes, start and stop roles, create tasks and add projects there. It listens on this computer only and needs no account. `--read-only` shows and changes nothing. See `docs/dashboard.md`.
+- **A demo.** `relay demo` runs a task through the real engine in a throwaway project, with a script playing the roles: no Claude Code, no account, no network. `relay demo --dashboard` fills four made-up projects to look around in.
+- **A shorter start.** `relay init` finds a project's test command, writes its profile, makes the ledger and registers it. `relay new` writes the brief and, with `--start`, makes the branch and checkout and starts the task.
+- `relay run` goes on role after role until the task is finished or needs you. `relay resume` hands an unfinished step to its role again with the same prompt. `relay stop` ends a role Relay is running and leaves the step open.
+- `checks` in a project's profile: commands such as a linter or type checker that Relay runs after the tests pass and before a review. The list is read from the base branch.
+- Practices: Markdown files in `.relay/practices/`, given only to the roles and the changes they are about, read from the base branch.
+- `relay decide --seen` refuses a decision when the step, its report or the commit changed since it was read.
+- `relay doctor` checks the machine, the install, the registered projects and the ledger. For each open task whose checkout is gone it says whether the work is still on the branch and the command that brings it back. In 0.2.0 it was a placeholder.
+- New documents: the security model, the architecture, integrations and troubleshooting, with how to remove Relay.
+
+### Changed
+
+- Two commands cannot work on the same task at once. The second is refused.
+- An approval says where it came from: an agent's session, or `unverified`. Receipts list "Recorded approvals", not "Human sign-offs", because Relay does not check who ran a command.
+- The ledger records when a role's process ended, so a role that stopped without a report shows as stopped and not as running.
+- The JSON API's approvals gain `commit`, `actor`, `agent_session`, `via` and `provenance`; `relay.profile` gains `practices`; a test run with checks gains `checks`. The schema version is still 5.
+
+### Fixed
+
+- The README said `--auto` goes on until a gate. It runs one role. `relay run` is the command that goes on.
+- The ledger check no longer reports a healthy ledger as damaged while another Relay process is writing.
+
+- Every task with a brief or plan you had approved stopped for good at its last step: that approval was tied to the commit it was given at, and the Builder then moved the branch. Approving a brief or a plan is no longer a sign-off on code. An approval of code that is out of date now stops the task with a question, `approval_outdated`, and an answer, where it used to be a dead end. `relay finalize` and `relay deploy` still refuse one.
+- An aborted task stays closed. A role that was still running could reopen it.
+- `relay stop` during Relay's own test run ends the tests too.
+- `relay audit --exceptions` and receipts no longer list an approved brief or plan as an outdated approval.
+- Stopping two roles on a Mac could fail halfway when one had just ended.
+- `relay card` and `relay waiting` say when a role ended without a report or a checkout is gone, and the card shows Relay's own test result when that is why the task stopped.
+- `relay status` for a task that does not exist fails, with exit code 1.
+- `./setup.sh` looks past a `python3` that is too old, such as the one that comes with macOS, for a newer one, and says so when there is none.
+- `relay doctor` no longer calls a new install broken for having no ledger yet.
+- A mistyped command gets one line, not the whole help.
+
+### Upgrading
+
+Run `./setup.sh` from the new version. The ledger's version does not change, so `relay rollback` to 0.2.0 works. A 0.2.0 install does not know `checks` in a profile and calls it an unknown key.
+
 ## 0.2.0
 
 ### Added

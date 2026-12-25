@@ -131,7 +131,7 @@ def _test_run_prompt(task_id: str, test_run: dict | None, next_phase: str) -> st
         text += f"\nFull output: {log}"
     if next_phase == "builder" and test_run.get("outcome") in evidence.FAILING_OUTCOMES:
         text += ("\n\nThis step exists because that run did not pass. Relay's run is the "
-                 "record: make the profile's test command pass at a commit, with nothing "
+                 "record: make the profile's test command and the project's checks pass at a commit, with nothing "
                  "left uncommitted, before reporting ready again.")
         if test_run.get("reason"):
             text += f"\n{test_run['reason']}"

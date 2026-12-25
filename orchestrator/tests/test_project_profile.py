@@ -315,7 +315,7 @@ class TestAProfileRelayDoesNotRead:
 
 class TestProfileCommand:
     PAYLOAD_KEYS = {"schema", "schema_version", "ok", "repo", "repo_path", "profile_path",
-                    "found", "valid", "errors", "warnings", "profile"}
+                    "found", "valid", "errors", "warnings", "profile", "practices"}
 
     @pytest.fixture(autouse=True)
     def no_registry(self, monkeypatch):

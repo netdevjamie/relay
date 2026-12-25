@@ -2,11 +2,77 @@
 
 Every `relay` command, with what it is for and an example. `relay --help` prints the same list in short. Commands that take a task id read the task folder `~/Projects/.relay/tasks/<task-id>/` and, with `persistence_backend: sqlite`, the ledger beside it.
 
+## Everyday
+
+### `relay demo`
+
+Shows Relay at work in a throwaway project, with a script playing the roles. The engine, the commits and the test runs are real. It needs no Claude Code, account or network, leaves your projects and Relay's records alone, and removes itself.
+
+```bash
+relay demo
+relay demo --dashboard        # four made-up projects, in the dashboard; Ctrl+C removes them
+relay demo --keep             # keep the folder and say where it is
+```
+
+### `relay init`
+
+Sets up a project: makes the ledger on a new install, works out the test command, writes `.relay/profile.yaml` and registers the repository. It asks before it uses a test command it guessed. Commit the two files it writes.
+
+```bash
+relay init
+relay init ~/code/shop --alias shop --test-command "npm test"
+relay init --yes              # take what it finds, ask nothing
+```
+
+### `relay new`
+
+Writes a task's brief. `--start` also makes a branch and a checkout for it under `~/Projects/.relay/worktrees/` and starts the first role. Without `--risky` the task is taken to be risky. Relay never removes the checkout.
+
+```bash
+relay new cap-title-length --repo shop --size fix --risky no \
+  --goal "Titles longer than 80 characters are cut at a word." \
+  --criterion "A title of 80 characters or less is unchanged." --start --auto
+```
+
+### `relay run`
+
+Goes on from wherever the task stands, role after role, until it is finished or needs you. Starts each role with Claude Code, like `--auto`. It approves nothing.
+
+```bash
+relay run cap-title-length
+```
+
+### `relay resume`
+
+Hands the open step to its role again, with the prompt it had, after a role ended with no report. It is the same step, not a new one and not an approval.
+
+```bash
+relay resume cap-title-length           # print the prompt
+relay resume cap-title-length --auto    # start the role
+```
+
+### `relay stop`
+
+Ends the role Relay is running on a task. The step stays open and its files stay as they are.
+
+```bash
+relay stop cap-title-length
+```
+
+### `relay dashboard`
+
+Every project and task in your browser, on this computer only. See [dashboard.md](dashboard.md).
+
+```bash
+relay dashboard
+relay dashboard --read-only --port 8080 --no-open
+```
+
 ## Running a task
 
 ### `relay start`
 
-Starts a task from its brief, in the checkout you run it from (or the one `--worktree` names). That checkout must be on a branch of its own; Relay makes no worktree. Prints the first role's prompt.
+Starts a task from its brief, in the checkout you run it from (or the one `--worktree` names). That checkout must be on a branch of its own; `relay new --start` makes one for you. Prints the first role's prompt.
 
 ```bash
 git switch -c add-max-length
@@ -144,6 +210,10 @@ relay decide add-max-length send-back --step 3 --gate approval --note-file note.
 relay decide add-max-length move-to --step 3 --gate approval --to tester
 ```
 
+When code was committed after you signed it off, the card offers `approve-commit`: it records your approval of the commit the card names and goes on. It needs the `--seen` value the card prints, so a commit made since then is never the one approved.
+
+`--seen FINGERPRINT` also refuses when the step's report, its test run or the commit is not what it was when the fingerprint was taken. The dashboard sends it.
+
 ## Setting up
 
 ### `relay register`
@@ -165,7 +235,7 @@ relay profile ~/slugify --json
 
 ### `relay doctor`
 
-Meant to check the install end to end. Today it is a scaffold: it prints a header and checks nothing (`docs/known-limits.md`).
+Says whether this machine is fit to run Relay. It checks that Python is new enough and can read XML (test results are XML), that git and Claude Code are on the PATH, that the config loads, that the live version is whole and its role files are the installed ones, that every registered repository is still there, that the ledger's event chain is unbroken, and that each open task still has its checkout. It changes nothing. An `ERROR` makes it exit 1; a `WARN` does not. It does not start a role or run a project's tests.
 
 ```bash
 relay doctor
@@ -232,17 +302,19 @@ relay audit --commit "$(git rev-parse HEAD)" --format json
 relay audit --exceptions
 ```
 
-The read-only SQL views are `v_change_audit`, `v_human_signoffs`, and `v_audit_exceptions`. Exceptions include overrides, logged follow-ups, and approvals or test results for a different commit from the last recorded checkout HEAD. Relay has no follow-up close event, so logged items stay open in this view. A missing commit or actor means unknown.
+The read-only SQL views are `v_change_audit`, `v_human_signoffs`, and `v_audit_exceptions`. Exceptions include overrides, logged follow-ups, and sign-offs or test results for a different commit from the last recorded checkout HEAD. The command leaves out an approval of a brief or a plan, which is not a sign-off on code; the SQL view counts it. Relay has no follow-up close event, so logged items stay open in this view. A missing commit or actor means unknown.
 
 ### `relay approve`
 
-Records a human sign-off on the task checkout's current commit without advancing the task. Set `RELAY_ACTOR` to name the signer. Otherwise Relay reads the Git user name and email. These values identify the recorded actor and are self-reported.
+Records an approval of the task checkout's current commit without advancing the task. Set `RELAY_ACTOR` to name the signer. Otherwise Relay reads the Git user name and email. These values identify the recorded actor and are self-reported.
 
 ```bash
 RELAY_ACTOR="Release owner" relay approve change-42
 ```
 
-A new commit after sign-off blocks closing the task or proceeding to deployment. Review the new commit and run `relay approve` again. Tasks without a prior sign-off retain their existing workflow gates. The release records below require a sign-off on the current commit.
+Run in an agent's shell (Claude Code or Codex set a variable Relay reads; `RELAY_SESSION` names any other tool), the approval also records that session, and the receipt says so. An override run there moves the task and is not an approval: it cannot stand in for `relay approve` at `finalize` or `deploy`, and the receipt lists it under "Moved on by an agent session". Like the actor, the session is self-reported.
+
+A new commit after approval blocks closing the task or proceeding to deployment. Review the new commit and run `relay approve` again. Tasks without an earlier approval keep their existing workflow gates. The release records below need an approval of the current commit.
 
 ### `relay finalize` and `relay deploy`
 

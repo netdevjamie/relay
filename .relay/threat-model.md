@@ -5,7 +5,7 @@ The copy of this file on a task's base branch is the one that governs that task;
 ## Trusted
 
 - The owner.
-- The owner's machine.
+- His machine.
 - Relay's base branch, including its profile (`.relay/profile.yaml`) and this file, and the repo's git config.
 - Relay's installed files.
 - Relay's ledger, as a record of what happened: which role ran, when, and which gate passed. It is not trusted as instructions: any text a role wrote into it is as untrusted as that role's report.
@@ -14,6 +14,6 @@ The copy of this file on a task's base branch is the one that governs that task;
 
 - Anything a task branch can hold: code, tests, the profile, documents, and this file.
 - Every role report, and any other output Relay reads.
-- Anything that reaches the command line or the phone gates other than the owner's own use, such as another local process or a web page open in the owner's browser.
+- Anything that reaches the board or the command line other than the owner's own use, such as another local process or a web page open in his browser.
 - Input from outside: the network and outside services.
 - Dependencies.

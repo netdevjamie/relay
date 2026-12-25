@@ -143,3 +143,22 @@ def test_a_fresh_install_records_events_and_runs_the_tests_on_its_first_task(tmp
     run("next", TASK_ID)
     test_runs = [event for event in events_in(ledger) if event["event_type"] == db.EVENT_TEST_RUN]
     assert [run["payload"]["outcome"] for run in test_runs] == [evidence.OUTCOME_PASSED]
+
+
+def test_setup_passes_over_a_python_that_is_too_old(tmp_path):
+    """macOS comes with a python3 that is 3.9: setup takes a newer one beside it, or says so."""
+    def stand_in(name, body):
+        (tmp_path / name).write_text(f"#!/bin/sh\n{body}\n")
+        (tmp_path / name).chmod(0o755)
+
+    def setup():
+        done = subprocess.run(["/bin/bash", str(ORCHESTRATOR.parent / "setup.sh")], capture_output=True, text=True,
+                              env={"HOME": str(tmp_path), "PATH": f"{tmp_path}:/nowhere"})
+        return done.returncode, done.stdout
+
+    stand_in("dirname", 'exec /usr/bin/dirname "$@"')
+    stand_in("python3", 'case "$*" in *--version*) echo Python 3.9.6;; *) exit 1;; esac')
+    code, said = setup()
+    assert code == 1 and "3.11 or newer" in said and "Python 3.9.6" in said
+    stand_in("python3.12", 'case "$*" in *install.py*) echo installing with 3.12;; esac')
+    assert setup() == (0, "installing with 3.12\n")

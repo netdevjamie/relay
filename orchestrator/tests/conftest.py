@@ -25,7 +25,12 @@ import pytest
 
 _TEST_RELAY_HOME = tempfile.mkdtemp(prefix="relay-test-home-")
 os.environ["RELAY_HOME"] = _TEST_RELAY_HOME
+os.environ["RELAY_KEEP_AWAKE"] = "0"  # the relay commands tests start in processes of their own
 atexit.register(shutil.rmtree, _TEST_RELAY_HOME, ignore_errors=True)
+
+# The suite may itself run inside an agent's session. What a command records of that must not depend on it.
+for _variable in ("RELAY_SESSION", "CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SANDBOX"):
+    os.environ.pop(_variable, None)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 

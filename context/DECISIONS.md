@@ -204,6 +204,28 @@ To change one, add the new decision and say which one it replaces.
   is never merged, and `relay start` refuses a `proto/` branch. Fast demos
   and careful delivery need different processes; this keeps them apart.
 
+## The dashboard and approvals
+
+- **The dashboard is a view and a hand, not an engine.** It reads through the
+  read API and changes things only by running `relay` as a child process, so
+  there is one set of rules and one writer. It binds to 127.0.0.1 with no
+  option to change that, needs a key made for each run, and has no dependency
+  and no build step.
+- **It shows the sequence, not a score.** The steps a task went through, with
+  the failed ones marked, are what Relay knows that a chat window does not.
+  Progress bars, costs and confidence are not measured, so not shown.
+- **An approval is never called verified.** Its provenance is `agent_session`
+  or `unverified`, worked out when read. A stronger word waits for something
+  that checks.
+- **Approving a brief is not a sign-off on code.** It was given before the
+  code existed. A sign-off on code that later commits outdate becomes a
+  question again, and `relay finalize` and `relay deploy` refuse it.
+- **What a project adds is read from the base.** Its `checks` and practices
+  come from the task's base commit, so a branch cannot loosen the rules it is
+  held to. Practices are matched by role and path: no index, no embeddings.
+- **`relay new --start` makes the branch and the worktree.** Relay never
+  removes one, since it may hold the only copy of someone's work.
+
 ## Process
 
 - **Every task is a `work`, `right` or `fast` pass.** Readability blocks on

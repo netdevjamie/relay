@@ -312,7 +312,7 @@ class TestRetries:
 
 class TestWorktree:
     def test_worktree_fields_round_trip(self, conn, tmp_path):
-        worktree_path = "/tmp/worktrees/relay-wt1"
+        worktree_path = "/home/dev/worktrees/relay-wt1"
         db.create_task(conn, "wt1")
         _save(conn, "wt1", worktree_path=worktree_path, branch="relay/wt1", base="origin/main")
 

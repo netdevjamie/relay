@@ -135,3 +135,106 @@ def test_a_ledger_whose_check_fails_every_time_is_still_called_corrupt(ledger, m
 
     assert ledger.read_bytes() == torn
     assert all("mode=ro&immutable=1" in opened for opened in watch.opened)
+
+
+# ---------------------------------------------------------------------------
+# A checkpoint that stopped part way. The main file is torn, but every torn
+# page is whole in the WAL, so the ledger is healthy and SQLite reads it.
+# ---------------------------------------------------------------------------
+
+def _write_torn_header(ledger: Path) -> None:
+    ledger.write_bytes(mid_write_copy_of(ledger.read_bytes()))
+
+
+def _pages_in_the_wal(ledger: Path, page_size: int) -> set[int]:
+    """The page number that starts each frame, after the WAL's 32 byte header."""
+    wal = Path(f"{ledger}-wal").read_bytes()
+    return {int.from_bytes(wal[start:start + 4], "big") for start in range(32, len(wal), 24 + page_size)}
+
+
+def _write_garbage_over_a_page(ledger: Path, *, in_the_wal: bool) -> None:
+    content = bytearray(ledger.read_bytes())
+    page_size = int.from_bytes(content[16:18], "big")
+    covered = _pages_in_the_wal(ledger, page_size)
+    page = max(number for number in range(2, len(content) // page_size + 1)
+               if (number in covered) == in_the_wal)
+    content[(page - 1) * page_size:page * page_size] = b"\xff" * page_size
+    ledger.write_bytes(content)
+
+
+@pytest.fixture(params=["writer still open", "writer killed"])
+def ledger_with_unmerged_writes(request, ledger, tmp_path):
+    """A ledger whose page 1 has a newer copy in the WAL: beside a paused
+    writer, or as a killed one leaves it, with no -shm."""
+    writer = sqlite3.connect(ledger)
+    writer.execute("PRAGMA wal_autocheckpoint = 0")
+    writer.execute("CREATE TABLE written_last (value TEXT)")
+    writer.execute("INSERT INTO written_last VALUES ('kept')")
+    writer.commit()
+    if request.param == "writer still open":
+        yield ledger
+        writer.close()
+        return
+    killed = tmp_path / "killed"
+    killed.mkdir()
+    for suffix in ("", "-wal"):
+        (killed / f"relay.db{suffix}").write_bytes(Path(f"{ledger}{suffix}").read_bytes())
+    writer.close()
+    yield killed / "relay.db"
+
+
+def _ledger_and_wal(ledger: Path) -> tuple[bytes, bytes]:
+    return ledger.read_bytes(), Path(f"{ledger}-wal").read_bytes()
+
+
+def test_a_ledger_left_part_way_through_a_checkpoint_is_healthy(ledger_with_unmerged_writes):
+    ledger = ledger_with_unmerged_writes
+    _write_torn_header(ledger)
+    before = _ledger_and_wal(ledger)
+
+    integrity, error = db._probe_integrity(ledger)
+
+    assert (integrity, error) == ("ok", None)
+    assert _ledger_and_wal(ledger) == before, "the check must not write the ledger"
+
+
+@pytest.mark.parametrize("read_only", [True, False])
+def test_that_ledger_opens_with_its_last_write(ledger_with_unmerged_writes, read_only):
+    _write_torn_header(ledger_with_unmerged_writes)
+
+    connection = db.connect_existing(ledger_with_unmerged_writes, read_only=read_only)
+    try:
+        assert connection.execute("SELECT value FROM written_last").fetchone()[0] == "kept"
+    finally:
+        connection.close()
+
+
+def test_a_whole_torn_page_the_wal_covers_is_healthy(ledger_with_unmerged_writes):
+    _write_garbage_over_a_page(ledger_with_unmerged_writes, in_the_wal=True)
+
+    assert db._probe_integrity(ledger_with_unmerged_writes) == ("ok", None)
+
+
+def test_a_damaged_wal_does_not_make_a_torn_ledger_healthy(ledger_with_unmerged_writes):
+    """SQLite drops WAL frames whose checksum is wrong, so the torn page is the only one left."""
+    if Path(f"{ledger_with_unmerged_writes}-shm").exists():
+        pytest.skip("an open writer's index is already built; SQLite does not check the frames again")
+    wal = Path(f"{ledger_with_unmerged_writes}-wal")
+    _write_torn_header(ledger_with_unmerged_writes)
+    content = bytearray(wal.read_bytes())
+    content[32 + 24 + 100] ^= 0xFF
+    wal.write_bytes(content)
+
+    with pytest.raises(db.DatabaseCorrupt):
+        db.connect_existing(ledger_with_unmerged_writes)
+
+
+def test_damage_the_wal_does_not_cover_is_still_corrupt_and_untouched(ledger_with_unmerged_writes):
+    ledger = ledger_with_unmerged_writes
+    _write_garbage_over_a_page(ledger, in_the_wal=False)
+    before = _ledger_and_wal(ledger)
+
+    with pytest.raises(db.DatabaseCorrupt):
+        db.connect_existing(ledger)
+
+    assert _ledger_and_wal(ledger) == before

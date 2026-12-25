@@ -77,10 +77,10 @@ def test_a_non_zero_exit_stops_relay_and_says_the_role_did_not_start(monkeypatch
     assert "Relay stopped here" in out
 
 
-def test_a_non_zero_exit_names_the_command_that_dispatches_the_phase_again(monkeypatch, capsys):
+def test_a_non_zero_exit_names_the_command_that_hands_out_the_step_again(monkeypatch, capsys):
     record_commands(monkeypatch, returncode=2)
     assert agents.invoke_agent("reviewer", TASK, "the prompt", NO_CONFIG, auto=True) == 1
-    assert f"{settings._CLI_CMD} override {TASK} reviewer --auto" in capsys.readouterr().out
+    assert f"{settings._CLI_CMD} run {TASK}" in capsys.readouterr().out
 
 
 def test_a_phase_with_no_role_file_is_refused_under_auto_before_claude_runs(

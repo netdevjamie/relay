@@ -8,6 +8,7 @@ from pathlib import Path
 
 import agents
 import parallel_gates
+import practices
 import timing
 import arbiter
 import arbiter_record
@@ -23,7 +24,7 @@ from settings import (
 from run_state import _is_agent_artifact, frontmatter_in, load_run_state
 from routing import (
     GATE_APPROVAL, GATE_ARBITER_NEEDS_OWNER, GATE_ARBITER_UNREADABLE, GATE_BLOCKED,
-    GATE_DEPLOY_APPROVAL, GATE_RETRY_LIMIT, GATE_RISK_UNANSWERED, ROUTE_ADVANCE, ROUTE_COMPLETE,
+    GATE_APPROVAL_OUTDATED, GATE_DEPLOY_APPROVAL, GATE_RETRY_LIMIT, GATE_RISK_UNANSWERED, ROUTE_ADVANCE, ROUTE_COMPLETE,
     ROUTE_COMPLETE_SKIPPING_OPS, ROUTE_RETRY_LIMIT, SEND_BACK_GATE_KINDS, VERDICTS_RELAY_TESTS,
     _deploy_flag, decide_routing, fix_round_summary,
 )
@@ -57,6 +58,9 @@ GATE_CLOSED = "closed"                      # completed or abandoned
 # Not routing's: a stopped step never reaches routing.
 GATE_TIME_LIMIT = "time_limit"
 
+ERROR_BAD_REQUEST = "bad_request"
+ERROR_FORBIDDEN = "forbidden"
+ERROR_NOT_FOUND = "not_found"
 ERROR_TASK_NOT_FOUND = "task_not_found"
 ERROR_LEDGER_UNAVAILABLE = "ledger_unavailable"
 ERROR_INTERNAL = "internal_error"
@@ -374,10 +378,30 @@ def _arbiter_details(latest_step: dict, decision, problem: str | None = None) ->
             "problem": problem if problem is not None else (decision.arbiter_problem if decision else None)}
 
 
+def reaches_a_release(decision) -> bool:
+    """Whether what routing decided closes the task or reaches Ops, where a sign-off must be for
+    the commit the checkout holds."""
+    return (decision.outcome in (ROUTE_COMPLETE, ROUTE_COMPLETE_SKIPPING_OPS) or
+            decision.next_phase in ("ops", "done") or decision.gate_kind == GATE_DEPLOY_APPROVAL)
+
+
+def _outdated_approval(task_id: str, decision, config: dict) -> str | None:
+    """What `relay next` would refuse with here (commands._stale_approval), read only."""
+    if not _sqlite_enabled(config) or not reaches_a_release(decision):
+        return None
+    return db.outdated_approval(get_db_connection(), task_id)
+
+
 def _gate_for_decision(task_id: str, state: dict, decided: dict, config: dict) -> dict:
     decision = decided["decision"]
     if state.get("status") == "blocked" and decision.outcome != ROUTE_RETRY_LIMIT:
         return _paused_gate()
+    outdated = _outdated_approval(task_id, decision, config)
+    if outdated:
+        return _gate(GATE_WAITING_ON_OWNER, outdated, kind=GATE_APPROVAL_OUTDATED,
+                     next_phase=decision.next_phase or "done",
+                     approve_command=f"{_CLI_CMD} approve {task_id}",
+                     send_back_command=f"{_CLI_CMD} send-back {task_id}")
     reroute = decision.reroute.as_record() if decision.reroute else None
     if decision.outcome in (ROUTE_COMPLETE, ROUTE_COMPLETE_SKIPPING_OPS):
         return _gate(GATE_READY, decision.reason, next_phase="done", reroute=reroute)
@@ -424,8 +448,38 @@ def read_approvals(task_id: str, config: dict) -> list[dict]:
         payload = event.get("payload") or {}
         approvals.append({"phase": event["phase"], "next_phase": payload.get("next_phase"),
                           "method": payload.get("method"), "note": payload.get("note"),
-                          "timestamp": event["timestamp"]})
+                          "timestamp": event["timestamp"], "commit": None, "actor": None,
+                          "agent_session": payload.get("agent_session"), "via": payload.get("via"),
+                          "provenance": provenance_of(payload)})
+    for approval, identity in zip(approvals, db.approval_identities(get_db_connection(), task_id)):
+        approval.update(identity)
     return approvals
+
+
+def ended_roles(config: dict, task_id: str | None = None) -> dict[tuple[str, int], dict]:
+    """Each step whose role is known to have ended and was not started again
+    since, as (task, step): {at, stopped}. `stopped` is true when `relay stop` ended it."""
+    if not _sqlite_enabled(config):
+        return {}
+    where, values = ("AND task_id = ?", (task_id,)) if task_id else ("", ())
+    last: dict[tuple[str, int], dict | None] = {}
+    for row in get_db_connection().execute(
+            f"SELECT task_id, step, event_type, payload, timestamp FROM events WHERE event_type IN (?, ?) {where} "
+            f"ORDER BY id", (db.EVENT_ROLE_ENDED, db.EVENT_STEP_RESUMED, *values)):
+        ended = row[2] == db.EVENT_ROLE_ENDED
+        # `relay stop` writes the last of the two events a stopped role leaves.
+        last[(row[0], row[1])] = {"at": row[4], "stopped": '"stopped": true' in (row[3] or "")} if ended else None
+    return {key: found for key, found in last.items() if found}
+
+
+# Who recorded an approval, as far as Relay can tell. None of them says that
+# Relay verified a person: it has no way to (docs/security.md).
+RECORDED_BY_AGENT = "agent_session"  # an agent tool's shell ran the command
+RECORDED_UNVERIFIED = "unverified"   # no agent session was seen, or it was recorded before Relay looked
+
+
+def provenance_of(payload: dict) -> str:
+    return RECORDED_BY_AGENT if payload.get("agent_session") else RECORDED_UNVERIFIED
 
 
 def read_interruptions(task_id: str, config: dict) -> list[dict]:
@@ -490,13 +544,19 @@ def status_payload(task_id: str, config: dict) -> dict:
     task.update({"next_step": state.get("next_step"), "worktree_path": state.get("worktree_path"),
                  "branch": state.get("branch"), "base": state.get("base")})
     test_runs = read_test_runs(task_id, config)
+    gate = read_gate(task_id, state, latest_step, config)
+    if gate["state"] == GATE_WAITING_ON_OWNER and gate["kind"] != GATE_APPROVAL_OUTDATED and _sqlite_enabled(config):
+        # Some answers here may close the task, and closing is refused until this is settled.
+        outdated = db.outdated_approval(get_db_connection(), task_id)
+        if outdated:
+            gate["outdated_approval"] = outdated
     return _envelope("relay.status", {
         "task": task,
         "retries": dict(state.get("retries") or {}),
         "max_retries": config.get("max_retries", 3),
         "history": history,
         "latest_step": latest_step,
-        "gate": read_gate(task_id, state, latest_step, config),
+        "gate": gate,
         "approvals": read_approvals(task_id, config),
         "test_runs": test_runs,
         "interruptions": read_interruptions(task_id, config),
@@ -607,7 +667,10 @@ def profile_payload(alias_or_path: str) -> dict:
     (ok is true, valid is false); only an unknown repo is an error."""
     repo_path = _repo_path_for(alias_or_path)
     report = project_profile.load_profile(repo_path)
+    used, problems = practices.read(repo_path, "HEAD")
     return _envelope("relay.profile", {
+        # As committed in this checkout. A task reads them at its base commit.
+        "practices": {"used": [practice.path for practice in used], "problems": problems},
         "repo": alias_or_path,
         "repo_path": str(repo_path),
         "profile_path": str(report.path),

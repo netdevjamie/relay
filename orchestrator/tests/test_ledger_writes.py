@@ -383,6 +383,11 @@ def _ledger_view(task_id: str) -> str:
     task = db.get_task(connection, task_id)
     events = [{key: event.get(key) for key in ("event_type", "phase", "step", "verdict", "payload")}
               for event in db.get_events(connection, task_id)]
+    for event in events:
+        # How long a step took is a time too: it differs when a second ticks over in one task and not the other.
+        if event["event_type"] == db.EVENT_VERDICT_RECORDED:
+            event["payload"] = {key: value for key, value in (event["payload"] or {}).items()
+                                if key != "duration_seconds"}
     for entry in task["history"]:
         entry.pop("timestamp")
     for key in ("task_id", "created", "updated"):

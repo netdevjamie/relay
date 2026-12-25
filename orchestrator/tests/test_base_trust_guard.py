@@ -31,6 +31,7 @@ ORCHESTRATOR = Path(__file__).resolve().parent.parent
 # one stores, copies or prints the name and never hands it to git. Anything
 # in base_trust may: it is the one helper.
 ALLOWED_BASE_READS = {
+    ("dashboard_view", "task"),  # shown on the page as a name, and used for nothing else
     ("db", "get_task"),                  # the ledger row into the state dict
     ("db", "generate_run_yaml"),         # the state dict into run.yaml text
     ("run_state", "save_run_state"),     # the state dict into the ledger

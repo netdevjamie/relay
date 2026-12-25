@@ -83,7 +83,7 @@ def test_ignored_files_present_are_noted_and_never_change_the_outcome(repo, tmp_
     (repo / ".env").write_text("A=1\n")
     run = evidence.run_tests(repo, tmp_path / "log.txt")
     assert (run.outcome, run.ignored_present) == ("passed", [".env", "node_modules/"])
-    assert "Ran with ignored files present: .env, node_modules/." in evidence.summary(run.to_record())
+    assert "Files git ignores were there when the tests ran: .env, node_modules/." in evidence.summary(run.to_record())
 
 
 def test_a_run_with_no_ignored_files_says_nothing_of_them(repo, tmp_path):

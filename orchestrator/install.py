@@ -182,6 +182,7 @@ def build_version(source: Path, folder: Path, version_id: str) -> list[str]:
     _copy_all(_regular_files(source / "hooks", "*.sh"), folder / "hooks", 0o755)
     _copy_all(_regular_files(source / "templates", "*.md")
               + _regular_files(source / "templates", "*.yaml"), folder / "templates")
+    _copy_all(_regular_files(source / "orchestrator" / "dashboard", "*"), orchestrator / "dashboard")
     copy_wrapper(source, folder)
     return write_role_files(folder, version_id, role_files)
 
@@ -510,8 +511,8 @@ def install(source: Path, relay_home: Path, home: Path, out=print, clock=utc_now
         remove_old_versions(relay_home, version_id, out, clock)
         report_role_files_left_alone(home, left_alone, outgoing, out)
         if not layout.ledger_path(relay_home).exists():
-            out("Next: make the ledger once with `relay recover --init`, then register a repo with "
-                "`relay register <path> --alias <name>`.")
+            out("Next: `relay demo` shows Relay at work in a throwaway project. "
+                "`relay init <path>` sets up a project of yours.")
     out(NEW_SESSION_NOTE)
     return 0
 

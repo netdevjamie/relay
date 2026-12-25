@@ -28,7 +28,9 @@ system Python, where Relay's dependencies are not installed.
 
 from __future__ import annotations
 
+import shutil
 import sqlite3
+import tempfile
 import urllib.parse
 from pathlib import Path
 
@@ -54,6 +56,60 @@ def open_read_only(ledger: Path) -> sqlite3.Connection:
         if not (_cannot_open(error) and is_wal_ledger(ledger)):
             raise
     return _opened(f"{address}?mode=rw", guarded=True)
+
+
+def integrity_with_wal(ledger: Path) -> str | None:
+    """PRAGMA integrity_check on the ledger as SQLite reads it, with the
+    writes still in relay.db-wal, or None when that says nothing more than
+    the main file does or cannot be read. The main file and the WAL are
+    never changed.
+
+    While a checkpoint copies those writes into the main file, or after one
+    was cut short, the main file alone is torn but the ledger is whole.
+    relay.db-shm says which way to read it. When it is there, a process may
+    be writing, and a mode=ro connection reads under SQLite's locks, also
+    when a checkpoint has just emptied the WAL. When it
+    is not, nobody has the ledger open, and SQLite would have to recover it
+    in place, so a private copy is recovered and checked instead."""
+    wal, shared = (ledger.with_name(ledger.name + suffix) for suffix in ("-wal", "-shm"))
+    try:
+        if shared.exists():
+            return _integrity(f"file:{urllib.parse.quote(str(ledger))}?mode=ro")
+        if not is_wal_ledger(ledger) or wal.stat().st_size == 0:
+            return None
+        with tempfile.TemporaryDirectory(prefix="relay-ledger-check-") as folder:
+            copy = Path(folder) / "ledger.db"
+            shutil.copyfile(ledger, copy)
+            shutil.copyfile(wal, copy.with_name(copy.name + "-wal"))
+            return _integrity(f"file:{urllib.parse.quote(str(copy))}?mode=rw")
+    except (OSError, sqlite3.Error):
+        return None
+
+
+def _integrity(address: str) -> str:
+    connection = _opened(address, guarded=False)
+    try:
+        _never_checkpoint_on_close(connection)
+        return health(connection)
+    finally:
+        connection.close()
+
+
+def health(connection: sqlite3.Connection) -> str:
+    """"ok", or what is wrong with the database as this connection reads
+    it. integrity_check alone passes some impossible freelist counts."""
+    result = connection.execute("PRAGMA integrity_check").fetchone()[0]
+    if result == "ok":
+        free_pages = connection.execute("PRAGMA freelist_count").fetchone()[0]
+        total_pages = connection.execute("PRAGMA page_count").fetchone()[0]
+        if free_pages > total_pages:
+            return "freelist count exceeds the database page count"
+    return result
+
+
+def _never_checkpoint_on_close(connection: sqlite3.Connection) -> None:
+    if hasattr(connection, "setconfig"):  # Python 3.12 and later
+        connection.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
 
 
 def is_wal_ledger(ledger: Path) -> bool:
@@ -89,8 +145,7 @@ def _opened(address: str, guarded: bool) -> sqlite3.Connection:
         if guarded:
             connection.execute("PRAGMA query_only = ON")
             connection.set_authorizer(only_reads)
-            if hasattr(connection, "setconfig"):  # Python 3.12 and later
-                connection.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+            _never_checkpoint_on_close(connection)
         connection.execute("SELECT count(*) FROM sqlite_master").fetchone()
     except BaseException:
         connection.close()

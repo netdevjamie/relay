@@ -30,7 +30,7 @@ def query(conn, args):
     select = "SELECT a.* FROM v_change_audit a"
     if args.exceptions:
         select = """SELECT a.task_id, a.repo, e.kind, e.event_id, e.detail FROM v_change_audit a
-                    JOIN v_audit_exceptions e USING(task_id)"""
+                    JOIN """ + db.AUDIT_EXCEPTIONS + " e USING(task_id)"
     filters, params = [], {}
     if args.repo:
         filters.append("a.repo=:repo")
@@ -66,19 +66,49 @@ def render(cursor, fmt):
             print("  ".join(v.ljust(w) for v, w in zip(row, widths)).rstrip())
 
 
+NO_ACTOR = ("Relay does not know whose approval to record. Set git's user.name and user.email, or "
+            "RELAY_ACTOR, then try again.")
+
+
+def _approve(conn, task_id, seen_head=None) -> tuple[str | None, str | None, str | None]:
+    """Sign off the commit the task's checkout holds. Returns (problem, head, actor)."""
+    with db.transaction(conn):
+        task = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+        if task is None:
+            return f"Unknown task: {task_id}", None, None
+        head, actor = audit_ledger.identity(task["worktree_path"])
+        if not head:
+            return "The task has no checkout with a commit to approve.", None, None
+        if not actor:
+            return NO_ACTOR, None, None
+        db.record_approval(conn, task_id, phase=task["current_phase"], next_phase=None,
+                           method="signoff", identity=(head, actor), seen_head=seen_head)
+    return None, head, actor
+
+
+def approve(conn, task_id, seen_head=None) -> str | None:
+    """Sign off the commit the task's checkout holds. Returns why not, or None when recorded."""
+    problem, _, _ = _approve(conn, task_id, seen_head=seen_head)
+    return problem
+
+
 def record_release(conn, args):
     task_id = args.task_id
+    if args.command == "approve":
+        problem, head, actor = _approve(conn, task_id)
+        if problem:
+            raise ValueError(problem)
+        print(f"Approved {task_id} at {head[:12]} (recorded as {actor}; unverified).")
+        return
     with db.transaction(conn):
         task = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
         if task is None:
             raise ValueError(f"Unknown task: {task_id}")
         head, actor = audit_ledger.identity(task["worktree_path"])
-        if not head or not actor:
-            raise ValueError("A checkout with a commit and a named actor are required.")
-        if args.command == "approve":
-            db.record_approval(conn, task_id, phase=task["current_phase"], next_phase=None,
-                               method="signoff", identity=(head, actor))
-            return
+        if not head:
+            raise ValueError("A checkout with a commit is required.")
+        if not actor:
+            raise ValueError(NO_ACTOR)
         refusal = db.release_refusal(conn, task_id, required=True, identity=(head, actor))
         if refusal:
             return refusal

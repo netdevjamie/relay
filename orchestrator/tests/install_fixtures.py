@@ -29,6 +29,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import sysconfig
 import time
 from pathlib import Path
 
@@ -373,9 +374,19 @@ def hook_command(role_file: Path) -> str:
 
 
 def fake_dependencies(folder: Path, interpreter=None) -> None:
-    """For in-process installs: a `.venv/bin/python3` that is the test
-    interpreter, which already has every package. The interpreter the
-    install chose is not used."""
-    python = folder / "orchestrator" / ".venv" / "bin" / "python3"
+    """For in-process installs: a `.venv` on the test interpreter's Python
+    that finds the packages the tests run with, without installing any. The
+    interpreter the install chose is not used.
+
+    A bare link to sys.executable is not enough: when the tests run in a
+    virtual environment, the link leads to the Python underneath it, which
+    need not have the packages."""
+    venv = folder / "orchestrator" / ".venv"
+    python = venv / "bin" / "python3"
     python.parent.mkdir(parents=True)
-    python.symlink_to(sys.executable)
+    base = Path(sys._base_executable).resolve()
+    python.symlink_to(base)
+    (venv / "pyvenv.cfg").write_text(f"home = {base.parent}\ninclude-system-site-packages = false\n")
+    packages = venv / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+    packages.mkdir(parents=True)
+    (packages / "test-packages.pth").write_text(sysconfig.get_path("purelib") + "\n")

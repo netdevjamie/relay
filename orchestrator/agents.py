@@ -10,11 +10,11 @@ every process it started.
 import os
 import signal
 import subprocess
-import threading
+import tempfile
 import time
-from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 
 import yaml
 
@@ -23,9 +23,11 @@ import awake
 import base_trust
 import db
 import report_reader
+import practices
 import role_context
 import run_state
 import settings
+import stop_signals
 from printable import printable
 from settings import _resolve_repo_path, _task_cwd, load_yaml
 
@@ -73,15 +75,6 @@ FULL_HISTORY_PHASES: frozenset = frozenset({"arbiter"})
 
 # How long a stopped role's process group has to exit after TERM before KILL.
 STOP_GRACE_SECONDS = 10
-
-# The signals that end Relay which a role, in a session of its own, does not
-# get: a closed terminal's and a plain `kill`'s. Relay stops the role first.
-RELAY_STOP_SIGNALS = (signal.SIGHUP, signal.SIGTERM)
-
-# The signals ignored once a stop of the role has begun, so that a second
-# one cannot cut the grace short and leave the role running: the two above
-# and Ctrl-C's.
-STOP_IGNORES_SIGNALS = (*RELAY_STOP_SIGNALS, signal.SIGINT)
 
 # The settings a role may have under `roles:` in Relay's config.
 ROLE_SETTING_KEYS = ("model", "effort", "timeout_seconds", "permission_mode", "autocompact_pct")
@@ -161,6 +154,8 @@ def build_prompt(phase: str, task_id: str, step: int, artifact_name: str,
             loc += ". Do not edit the repo anywhere else.\n"
         base += loc
 
+    base += _practices(phase, state)
+
     if phase == "ops" and state:
         addendum = _ops_addendum(state)
         if addendum:
@@ -203,6 +198,16 @@ def _committed_text(repo_path, commit: str, relative_path: str) -> str | None:
         return shown.stdout.decode("utf-8")
     except UnicodeDecodeError:
         return None
+
+
+def _practices(phase: str, state: dict | None) -> str:
+    """The project's practices for this role (practices.py), read in the
+    registered repo at the base commit Relay confirmed, like the Ops addendum."""
+    commit = base_trust.trusted_commit(state) if state else None
+    if commit is None or not state.get("repo") or not settings.REGISTRY_PATH:
+        return ""
+    repo_path = _resolve_repo_path(state["repo"])
+    return practices.for_role(phase, repo_path, commit, _task_cwd(state)) if repo_path else ""
 
 
 def _ops_addendum(state: dict) -> tuple[str, str] | None:
@@ -259,6 +264,48 @@ def artifact_name(phase: str, step: int, state: dict) -> str:
         return f"{step:02d}-tester-pass-{retry_count + 1}.md"
     else:
         return f"{step:02d}-{phase}.md"
+
+
+# ---------------------------------------------------------------------------
+# The prompt a step was handed, kept so the step can be started again
+# ---------------------------------------------------------------------------
+
+PROMPTS_FOLDER = "prompts"
+
+
+def prompt_path(task_id: str, step: int) -> Path:
+    return settings.TASKS_DIR / task_id / PROMPTS_FOLDER / f"{step:02d}.md"
+
+
+def keep_prompt(task_id: str, step: int | None, prompt: str) -> None:
+    """Save what a step's role is told. A prompt is built from the ledger as
+    it was when the step was handed out, so it cannot be worked out again
+    later. Not being able to save it never stops the step."""
+    if not isinstance(step, int):
+        return
+    path = prompt_path(task_id, step)
+    try:
+        path.parent.mkdir(exist_ok=True)
+        if path.parent.is_symlink():
+            raise OSError(f"{path.parent} is a link")
+        # Written beside it and moved into place, so a link left there is replaced and never followed.
+        descriptor, written = tempfile.mkstemp(dir=path.parent, prefix=".prompt-")
+        with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+            file.write(prompt)
+        os.replace(written, path)
+    except OSError as problem:
+        print(f"  Relay could not save this step's prompt ({problem}); "
+              f"`relay resume` will not be able to start it again.")
+
+
+def kept_prompt(task_id: str, step: int) -> str | None:
+    path = prompt_path(task_id, step)
+    if path.is_symlink() or path.parent.is_symlink() or not path.is_file():
+        return None
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -381,18 +428,34 @@ def launch_settings(phase: str, config: dict) -> LaunchSettings:
 
 
 def role_env(launch: LaunchSettings, base_env: dict[str, str] | None = None) -> dict[str, str] | None:
-    """Process environment for a role subprocess, or None to inherit unchanged."""
-    if launch.autocompact_pct is None:
-        return None
+    """Process environment for a role subprocess, or None to inherit unchanged.
+    What a role records did not come by way of the dashboard that started it."""
     env = dict(os.environ if base_env is None else base_env)
+    if launch.autocompact_pct is None and "RELAY_VIA" not in env:
+        return None
+    env.pop("RELAY_VIA", None)
+    if launch.autocompact_pct is None:
+        return env
     env["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"] = str(launch.autocompact_pct)
     return env
 
 
+def time_limit_note(launch: LaunchSettings) -> str:
+    """What a role started under --auto is told of its limit. A role that
+    does not know it can spend the whole time on checks and be stopped
+    before it has written its report."""
+    return (f"\n\nTIME LIMIT: Relay stops you {_minutes_or_seconds(launch.timeout_seconds, ' minutes', ' seconds')} "
+            f"after you start, finished or not, and a step without a finished report has to be run again. "
+            f"Do the checks that matter most first, and leave time to write the report. "
+            f"When Relay's own test run for this commit is given above, use its result: run only tests it does "
+            f"not cover or that you broke on purpose, not the whole suite again. "
+            f"Say in the report what you did not get to.")
+
+
 def claude_command(agent_name: str, prompt: str, launch: LaunchSettings) -> list[str]:
-    """The `claude` command line for one role: the agent, the prompt and
-    the model, then the effort and the permission mode."""
-    command = ["claude", "--agent", agent_name, "--print", prompt]
+    """The `claude` command line for one role: the agent, the prompt with
+    its time limit and the model, then the effort and the permission mode."""
+    command = ["claude", "--agent", agent_name, "--print", prompt + time_limit_note(launch)]
     if launch.model:
         command += ["--model", launch.model]
     if launch.effort:
@@ -439,8 +502,8 @@ class RoleRun:
 def _signal_group(group: int, signal_number: int) -> None:
     try:
         os.killpg(group, signal_number)
-    except ProcessLookupError:
-        pass  # every process in the group has already gone
+    except (ProcessLookupError, PermissionError):
+        pass  # every process in the group has already gone; macOS says "not permitted" while one is still a zombie
 
 
 def _stop_group(role: subprocess.Popen) -> None:
@@ -456,50 +519,11 @@ def _stop_group(role: subprocess.Popen) -> None:
     role.wait()
 
 
-class RelayStopped(BaseException):
-    """Relay got one of RELAY_STOP_SIGNALS while a role ran."""
-
-    def __init__(self, signal_number: int):
-        super().__init__(signal_number)
-        self.signal_number = signal_number
-
-
-def _raise_relay_stopped(signal_number, frame):
-    raise RelayStopped(signal_number)
-
-
-def _on_main_thread() -> bool:
-    return threading.current_thread() is threading.main_thread()
-
-
-@contextmanager
-def _stop_signals_raised():
-    """While the block runs, each of RELAY_STOP_SIGNALS raises RelayStopped,
-    and on leaving it the handlers Relay had for STOP_IGNORES_SIGNALS are
-    put back. A signal Relay was told to ignore (as under `nohup`) stays
-    ignored, as it is for the role. Only the main thread can set a handler;
-    elsewhere nothing changes."""
-    if not _on_main_thread():
-        yield
-        return
-    previous = {number: signal.getsignal(number) for number in STOP_IGNORES_SIGNALS}
-    for number in RELAY_STOP_SIGNALS:
-        if previous[number] != signal.SIG_IGN:
-            signal.signal(number, _raise_relay_stopped)
-    try:
-        yield
-    finally:
-        for number, handler in previous.items():
-            signal.signal(number, handler)
-
-
 def _stop_group_whatever_comes(role: subprocess.Popen) -> None:
-    """_stop_group with STOP_IGNORES_SIGNALS ignored from here on, so a
+    """_stop_group with stop_signals.STOP_IGNORES_SIGNALS ignored from here on, so a
     signal during the grace cannot leave the role running. Inside
-    _stop_signals_raised, whose end puts Relay's handlers back."""
-    if _on_main_thread():
-        for number in STOP_IGNORES_SIGNALS:
-            signal.signal(number, signal.SIG_IGN)
+    stop_signals.raised(), whose end puts Relay's handlers back."""
+    stop_signals.ignore_from_here()
     _stop_group(role)
 
 
@@ -513,14 +537,14 @@ def run_role(command: list[str], cwd: str | None, timeout_seconds: int, *,
     have without a role running."""
     started = time.monotonic()
     ending_signal = None
-    with _stop_signals_raised():
+    with stop_signals.raised():
         role = subprocess.Popen(command, cwd=cwd, env=env, start_new_session=True)
         try:
             returncode = role.wait(timeout=timeout_seconds)
         except subprocess.TimeoutExpired:
             _stop_group_whatever_comes(role)
             return RoleRun(None, True, int(time.monotonic() - started))
-        except RelayStopped as stopped:
+        except stop_signals.RelayStopped as stopped:
             _stop_group_whatever_comes(role)
             ending_signal = stopped.signal_number
         except BaseException:
@@ -528,7 +552,7 @@ def run_role(command: list[str], cwd: str | None, timeout_seconds: int, *,
             raise
     if ending_signal is not None:
         os.kill(os.getpid(), ending_signal)  # with Relay's own handler back in place
-        raise RelayStopped(ending_signal)  # reached only when that handler returns
+        raise stop_signals.RelayStopped(ending_signal)  # reached only when that handler returns
     return RoleRun(returncode, False, int(time.monotonic() - started))
 
 
@@ -546,11 +570,9 @@ class RoleLaunch:
 
 
 def _stop_groups_whatever_comes(roles: list[subprocess.Popen]) -> None:
-    """Stop every role's process group, with STOP_IGNORES_SIGNALS ignored
+    """Stop every role's process group, with stop_signals.STOP_IGNORES_SIGNALS ignored
     from here on, as _stop_group_whatever_comes does for one."""
-    if _on_main_thread():
-        for number in STOP_IGNORES_SIGNALS:
-            signal.signal(number, signal.SIG_IGN)
+    stop_signals.ignore_from_here()
     _stop_each_group(roles)
 
 
@@ -576,7 +598,7 @@ def run_roles_together(launches: list[RoleLaunch]) -> list[RoleRun]:
     ending_signal = None
     roles: list[subprocess.Popen] = []
     runs: list[RoleRun | None] = [None] * len(launches)
-    with _stop_signals_raised():
+    with stop_signals.raised():
         try:
             for launch in launches:
                 roles.append(subprocess.Popen(launch.command, cwd=launch.cwd,
@@ -593,7 +615,7 @@ def run_roles_together(launches: list[RoleLaunch]) -> list[RoleRun]:
                         runs[index] = RoleRun(None, True, int(time.monotonic() - started))
                 if any(run is None for run in runs):
                     time.sleep(POLL_SECONDS)
-        except RelayStopped as stopped:
+        except stop_signals.RelayStopped as stopped:
             _stop_groups_whatever_comes(roles)
             ending_signal = stopped.signal_number
         except BaseException:
@@ -601,7 +623,7 @@ def run_roles_together(launches: list[RoleLaunch]) -> list[RoleRun]:
             raise
     if ending_signal is not None:
         os.kill(os.getpid(), ending_signal)  # with Relay's own handler back in place
-        raise RelayStopped(ending_signal)  # reached only when that handler returns
+        raise stop_signals.RelayStopped(ending_signal)  # reached only when that handler returns
     return runs
 
 
@@ -638,6 +660,15 @@ class AlongsideRun:
     limit_source: str
 
 
+def _record_the_end(task_id: str, phase: str, step: int | None, run: RoleRun, config: dict) -> None:
+    """The ledger's record that a role Relay started has ended. One the
+    time limit stopped has a record of its own (time_limit_stop)."""
+    if step is None or run.timed_out or not settings._sqlite_enabled(config):
+        return
+    db.record_role_ended(settings.get_db_connection(), task_id, phase=phase, step=step,
+                         exit_code=run.returncode, ran_seconds=int(run.ran_seconds))
+
+
 def invoke_agent_with_another(phase: str, task_id: str, prompt: str, config: dict, *,
                               other_phase: str, other_prompt: str, cwd: str | None = None,
                               step: int | None = None) -> tuple[int, AlongsideRun | None]:
@@ -653,6 +684,7 @@ def invoke_agent_with_another(phase: str, task_id: str, prompt: str, config: dic
         print(f"\n  Relay cannot start {missing} automatically: no role file is named for it. "
               f"Nothing was started.")
         return 1, None
+    keep_prompt(task_id, step, prompt)
     task_dir = _hold_awake(phase, task_id, config)
     launch, other_launch = launch_settings(phase, config), launch_settings(other_phase, config)
     _announce_launch(phase, launch, cwd)
@@ -665,6 +697,7 @@ def invoke_agent_with_another(phase: str, task_id: str, prompt: str, config: dic
                        other_launch.timeout_seconds, role_env(other_launch))])
     finally:
         awake.release(task_dir)
+    _record_the_end(task_id, phase, step, run, config)
     alongside = AlongsideRun(other_run, other_launch.timeout_seconds, other_launch.timeout_source)
     if run.timed_out:
         return _stop_after_time_limit(phase, task_id, step, run, launch.timeout_seconds, config,
@@ -694,6 +727,7 @@ def invoke_agent(phase: str, task_id: str, prompt: str, config: dict,
         print(f"\n  Relay cannot start {phase} automatically: no role file is named for it. "
               f"Nothing was started.")
         return 1
+    keep_prompt(task_id, step, prompt)
 
     # The phase may run for a long time with nobody at the keyboard. In manual
     # mode Relay exits now and the agent runs elsewhere, so the hold is left
@@ -711,6 +745,7 @@ def invoke_agent(phase: str, task_id: str, prompt: str, config: dict,
                 run = run_role(claude_command(agent_name, prompt, launch), cwd, launch.timeout_seconds)
         finally:
             awake.release(task_dir)
+        _record_the_end(task_id, phase, step, run, config)
         if run.timed_out:
             return _stop_after_time_limit(phase, task_id, step, run, launch.timeout_seconds, config,
                                           limit_source=launch.timeout_source)
@@ -811,7 +846,7 @@ def _stop_after_a_failed_agent(phase: str, agent_name: str, task_id: str, exit_c
     print(f"\n  The {agent_name} role did not start or did not finish: claude exited with code "
           f"{exit_code}. Relay stopped here; nothing moved past this step.")
     if phase in settings.PIPELINE_ORDER or phase == settings.ARBITER:
-        print(f"  To start it again: {settings._CLI_CMD} override {task_id} {phase} --auto")
+        print(f"  To hand it the same step again: {settings._CLI_CMD} run {task_id}")
     else:
         print(f"  To see where the task stands: {settings._CLI_CMD} status {task_id}")
     return 1

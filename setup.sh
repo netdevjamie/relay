@@ -35,11 +35,25 @@ for arg in "$@"; do
     esac
 done
 
-if ! command -v python3 >/dev/null 2>&1; then
-    echo "Error: python3 was not found on PATH. Relay needs Python 3.11 or newer."
+# The first Python that is new enough and whole. The python3 that comes with
+# macOS is 3.9, and a Homebrew one can lose its XML library in an upgrade.
+PYTHON=""
+for name in python3 python3.14 python3.13 python3.12 python3.11; do
+    if command -v "$name" >/dev/null 2>&1 &&
+       "$name" -I -c 'import sys, pyexpat, sqlite3, venv; sys.exit(sys.version_info < (3, 11))' >/dev/null 2>&1; then
+        PYTHON="$name"
+        break
+    fi
+done
+if [ -z "$PYTHON" ]; then
+    echo "Error: Relay needs a working Python 3.11 or newer, and found none on PATH."
+    if command -v python3 >/dev/null 2>&1; then
+        echo "  python3 here is $(python3 --version 2>&1)."
+    fi
+    echo "  Install one from https://www.python.org/downloads/ or your package manager, then run ./setup.sh again."
     exit 1
 fi
 
 # -I: ignore PYTHON* variables and user packages (the installer needs only
 # the standard library); -B: write no bytecode into this checkout.
-exec python3 -I -B "${SCRIPT_DIR}/orchestrator/install.py" --from "${SCRIPT_DIR}"
+exec "$PYTHON" -I -B "${SCRIPT_DIR}/orchestrator/install.py" --from "${SCRIPT_DIR}"

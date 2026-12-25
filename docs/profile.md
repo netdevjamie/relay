@@ -15,16 +15,55 @@ Running: reading and checking a profile, the `relay profile` command, and test e
 
 Not built: `relay doctor` checking a profile's required CLIs, and Relay using the deploy targets to recognise or run a deploy.
 
-One rule is fixed already because it shapes what a profile may promise: **an approval never trusts the working copy's profile.** If Relay comes to run approved deploys, it will read the profile from the approved commit and record the target's exact command with the approval, so editing `command` after approval cannot change what runs.
+One rule is fixed now because it shapes what a profile may promise: **an approval never trusts the working copy's profile.** If Relay comes to run approved deploys, it will read the profile from the approved commit and record the target's exact command with the approval, so editing `command` after approval cannot change what runs.
 
 ## Rules
 
 - **Strict.** An unknown key is an error, so a typo can't be silently ignored.
-- **Read-only.** Relay never runs a command from the profile while checking it. The only profile command Relay runs today is `commands.test`, after the Builder and the Tester (see Test evidence).
+- **Read-only.** Relay never runs a command from the profile while checking it. The only profile command Relay runs today is `commands.test` and the `checks`, after the Builder and the Tester (see Checks and Test evidence).
 - **No secret values.** A secret entry holds a name and a location, nothing else.
 - **How commands will be run.** Every command in a profile (`commands.*`, a target's `command` and `smoke`, a CLI's `check`) is one line of shell, run with `sh -c` from the repo root. `cd sub && make test` is fine. The test command is stopped after `test_timeout_seconds` (Relay's own config, default 1800) and the run counts as failed. The meaning of the existing strings will not change within schema version 1.
 - **Not the profile's to set.** A profile cannot set a role's permission mode, model, effort or time limit. They are Relay's own config (`config.yaml` in the install, documented in the README under "Running roles automatically"), so a branch cannot change how its own roles run.
 - **Spelling counts.** When `platforms` is listed, a deploy target's or store's `platform` must be one of them, exactly as spelt.
+
+## Checks
+
+Commands that must pass before anyone reviews: a linter, a type checker, a build.
+
+```yaml
+checks:
+  - name: lint
+    run: npm run lint
+  - name: types
+    run: npx tsc --noEmit
+```
+
+- Relay runs them in order in the task's checkout after the tests pass, at the same commit, each with the test time limit. The first that fails fails the run, and the Builder gets the end of its output. No model spends time on what a command can find.
+- The list is read at the task's base commit. A branch that removes a check is still held to it, and one that adds a check adds it for later tasks.
+- A check that changes or leaves files makes the run `uncommitted`, like tests that do. Use a formatter's check mode, not its fix mode.
+- At most 10. Names are lower-case letters, digits and hyphens. The run's record lists each with its outcome, and its log is kept beside the test log.
+
+## Practices
+
+What your project wants every role to know, in Markdown files under `.relay/practices/`:
+
+```markdown
+---
+roles: [builder, reviewer]
+paths: ["api/*", "*.sql"]
+---
+# Every query takes parameters
+
+Never join text into SQL. `db.query(sql, values)` is the only way in.
+```
+
+- Without `roles` a practice is for every role. Without `paths` it is for every change. Both are optional, and so is the header. A `*` in a path also matches `/`.
+- A role is given the text of a practice when the branch has changed a file its `paths` match. Otherwise the prompt names it in one line, so a role about to touch those files can read it.
+- They are read at the task's base commit, so a branch cannot write itself a rule.
+- Limits: 40 files, 8 KB each, 24 KB in one prompt; the rest are named. `relay profile <alias>` lists the ones in use and why any is not.
+- They are advice to a model. Something that must hold belongs in a check.
+
+Good ones are short and name a decision, a convention, a mistake made before, or a rule of the platform. Leave out what any developer would do anyway.
 
 ## Test evidence
 
@@ -37,7 +76,7 @@ When the Builder reports `ready-for-review`, or the Tester reports `pass` or `pa
 | `timed_out` | The command ran past the time limit and was stopped. | Back to the Builder. |
 | `uncommitted` | The run does not describe a commit: the worktree had uncommitted changes (nothing was run), or the test command left unignored files behind or moved the branch. | Back to the Builder. |
 | `profile_broken` | The branch removed or broke a profile that its base has, so there was nothing valid to run. | Back to the Builder. |
-| `not_run` | The repo has no valid profile (and neither does the task's base), is not a git checkout, or the task has no working directory. | Routes on the agent's verdict; the next agent is told there is no recorded run. |
+| `not_run` | The repo has no valid profile (and neither does the task's base), is not a git checkout, or the task has no working directory. | Routes on the agent's verdict, and the next agent is told there is no recorded run. On a task that is not risky it stops for you after the Builder, because no Tester will run either. |
 
 - Going back to the Builder this way counts toward the retry limit, like any other loop back.
 - **Counts.** Counts come from `test_report` when the run wrote that file. A report left over from an earlier run is ignored. "Tests run" is the report's tests minus its skipped, so a test turned into a skip counts as one fewer.

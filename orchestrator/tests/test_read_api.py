@@ -165,7 +165,9 @@ class TestSchemas:
         advance_to_architect("shape-approval", sqlite_config)
         approvals = read_api.status_payload("shape-approval", sqlite_config)["approvals"]
         assert len(approvals) == 1
-        assert set(approvals[0]) == {"phase", "next_phase", "method", "note", "timestamp"}
+        assert set(approvals[0]) == {"phase", "next_phase", "method", "note", "timestamp", "commit",
+                                     "actor", "agent_session", "via", "provenance"}
+        assert approvals[0]["provenance"] == "unverified"
         assert approvals[0]["note"] is None
         assert approvals[0]["phase"] == "designer"
         assert approvals[0]["next_phase"] == "architect"
@@ -567,14 +569,14 @@ class TestReadsNeverWrite:
         task_dir = start_task("readonly", sqlite_config)
         write_artifact(task_dir, "01-designer.md", "designer", 1, "ready-for-architect")
         before_ledger = ledger_snapshot(sqlite_config)
-        before_files = {f.name: f.read_bytes() for f in task_dir.iterdir()}
+        before_files = {f.name: f.read_bytes() for f in task_dir.rglob("*") if f.is_file()}
 
         status = read_api.status_payload("readonly", sqlite_config)
         read_api.gate_check_payload("readonly", sqlite_config)
         read_api.list_payload(sqlite_config)
 
         assert ledger_snapshot(sqlite_config) == before_ledger
-        assert {f.name: f.read_bytes() for f in task_dir.iterdir()} == before_files
+        assert {f.name: f.read_bytes() for f in task_dir.rglob("*") if f.is_file()} == before_files
         assert status["latest_step"]["verdict"] == "ready-for-architect"
         assert status["latest_step"]["recorded"] is False
 

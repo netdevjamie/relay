@@ -203,6 +203,7 @@ def _ledger_with_step(tmp_path, task_id: str, artifact: str, created_at, phase="
     connection = sqlite3.connect(":memory:")
     connection.execute("CREATE TABLE steps (task_id TEXT, step INTEGER, phase TEXT, verdict TEXT, "
                        "artifact_filename TEXT, content_hash TEXT, created_at TEXT)")
+    connection.execute("CREATE TABLE tasks (task_id TEXT, status TEXT)")
     connection.execute("INSERT INTO steps VALUES (?, 4, ?, NULL, ?, NULL, ?)",
                        (task_id, phase, artifact, created_at))
     return connection
@@ -239,3 +240,10 @@ def test_a_recent_step_with_no_report_counts_until_the_window_ends(tmp_path):
                                    install_layout.utc_text(now - timedelta(minutes=119)))
     assert [step.task_id for step in running.active_steps(connection, tmp_path, now)] == ["t"]
     assert running.active_steps(connection, tmp_path, now + timedelta(minutes=2)) == []
+
+
+def test_a_step_of_an_aborted_task_holds_nothing(tmp_path):
+    ledger = _ledger_with_step(tmp_path, "t", "04-reviewer.md", datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+    assert len(running.active_steps(ledger, tmp_path, datetime.now(timezone.utc))) == 1
+    ledger.execute("INSERT INTO tasks VALUES ('t', 'abandoned')")
+    assert running.active_steps(ledger, tmp_path, datetime.now(timezone.utc)) == []

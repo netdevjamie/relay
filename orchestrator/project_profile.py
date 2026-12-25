@@ -37,7 +37,11 @@ NOT_READ = "The profile could not be read as YAML"
 TOP_LEVEL_KEYS = {"schema_version", "platforms", "commands", "test_report", "flaky_check_runs", "required_clis",
                   "deploy_targets", "stores", "secrets", "security_test_targets", "observability",
                   "test_files", "known_flaws_doc", "test_harness", "test_clean_checkout",
-                  "risk_paths"}
+                  "risk_paths", "checks"}
+CHECK_KEYS = {"name", "run"}
+MAX_CHECKS = 10
+# A check's name becomes part of its log's file name.
+CHECK_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
 COMMAND_NAMES = {"test", "build", "lint", "audit", "start"}
 REQUIRED_CLI_KEYS = {"name", "check"}
 DEPLOY_TARGET_KEYS = {"name", "platform", "command", "requires_cli", "smoke", "rollback",
@@ -174,6 +178,7 @@ def check_profile(data) -> tuple[list[str], list[str]]:
     _check_test_harness(data, errors)
     _check_test_clean_checkout(data, errors)
     check_risk_paths(data, errors)
+    _check_checks(data, errors)
     return errors, warnings
 
 
@@ -310,6 +315,29 @@ def check_risk_paths(data: dict, errors: list[str]) -> None:
 def _is_risk_pattern(pattern) -> bool:
     return (_is_text(pattern) and len(pattern) <= MAX_RISK_PATTERN_CHARACTERS
             and not any(character in pattern for character in "\0\n\r"))
+
+
+def _check_checks(data: dict, errors: list[str]) -> None:
+    """Commands that must pass before a review: a list of {name, run}.
+    Relay reads them from the base's profile, so a branch cannot drop one
+    for its own run."""
+    if "checks" not in data:
+        return
+    checks = data["checks"]
+    if not isinstance(checks, list) or not 1 <= len(checks) <= MAX_CHECKS:
+        errors.append(f"checks must be a list of 1 to {MAX_CHECKS} entries, each with a name and a run command.")
+        return
+    names = []
+    for number, check in enumerate(checks, 1):
+        if not isinstance(check, dict) or not _is_text(check.get("run")) \
+                or not isinstance(check.get("name"), str) or not CHECK_NAME.fullmatch(check["name"]):
+            errors.append(f"checks entry {number} needs a name (lower-case letters, digits and hyphens, at most 40) "
+                          f"and a run command.")
+            continue
+        _check_unknown_keys(check, CHECK_KEYS, f"checks entry {number}", errors)
+        names.append(check["name"])
+    if len(set(names)) != len(names):
+        errors.append("checks names must differ from each other.")
 
 
 def _check_test_clean_checkout(data: dict, errors: list[str]) -> None:

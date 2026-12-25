@@ -26,7 +26,7 @@ from read_api import GATE_READY, GATE_TIME_LIMIT, GATE_WAITING_ON_AGENT, GATE_WA
 from routing import (
     GATE_APPROVAL, GATE_ARBITER_ESCALATION, GATE_ARBITER_NEEDS_OWNER, GATE_ARBITER_UNREADABLE,
     GATE_BLOCKED, GATE_DEPLOY_APPROVAL, GATE_DEPLOY_FLAG_MISSING,
-    GATE_FIX_ROUNDS, GATE_OWNER_DECISION, GATE_RETRY_LIMIT, GATE_RISK_UNANSWERED,
+    GATE_APPROVAL_OUTDATED, GATE_FIX_ROUNDS, GATE_OWNER_DECISION, GATE_RETRY_LIMIT, GATE_RISK_UNANSWERED,
 )
 # The safe report readers live in run_state, below read_api, which reads
 # the same files to route; they are named here as they always were.
@@ -59,6 +59,7 @@ _ROW_LINE_BY_KIND = {
     GATE_ARBITER_NEEDS_OWNER: "The Arbiter's ruling needs your yes",
     GATE_ARBITER_UNREADABLE: "Relay could not act on the Arbiter",
     GATE_RISK_UNANSWERED: "Reviewer did not answer the risk hint",
+    GATE_APPROVAL_OUTDATED: "New commits since your approval",
 }
 
 # What the owner is being asked, by gate kind. {next} is the next phase
@@ -80,6 +81,8 @@ _ASK_BY_KIND = {
                              "again, or abort.",
     GATE_RISK_UNANSWERED: "The Reviewer did not answer the risk hint. Approve to go on to {next}, "
                           "send it back, or re-size it with relay resize.",
+    GATE_APPROVAL_OUTDATED: "The code changed after you approved it. Look at the new commits, then approve "
+                            "the commit the checkout holds now, or send it back.",
 }
 # Ahead of the ask at a retry-limit stop on a task the Arbiter has ruled on.
 LAST_RULED = "The Arbiter last ruled (step {step}): {decision}."
@@ -322,6 +325,34 @@ def _gate_headline(latest: dict | None, report: dict | None) -> str:
     if report and report["summary_in_doubt"]:
         return SUMMARY_NOT_READ.format(fallback=fallback)
     return fallback
+
+
+def question(gate: dict, phase: str | None) -> str:
+    """What the owner is asked at a gate, in Relay's own words. What a role
+    claims in its report is never the question."""
+    role, upcoming = role_title(phase), gate["next_phase"]
+    if gate["kind"] == GATE_APPROVAL:
+        if phase in ("designer", "architect"):
+            return f"Approve the {role}'s {'brief' if phase == 'designer' else 'plan'}?"
+        if upcoming == "done":
+            return "Accept these findings and close the task?"
+        return f"Go on to {role_title(upcoming)}?"
+    if gate["kind"] == GATE_BLOCKED or gate["kind"] not in _QUESTIONS:
+        return "This task is paused. How should it go on?"
+    return _QUESTIONS[gate["kind"]].format(role=role)
+
+
+_QUESTIONS = {
+    GATE_DEPLOY_APPROVAL: "Have you deployed this?",
+    GATE_DEPLOY_FLAG_MISSING: "Does this task end in a deploy? The plan does not say.",
+    GATE_OWNER_DECISION: "The {role} stopped for you. What should happen next?",
+    GATE_FIX_ROUNDS: "Send it back for another round?",
+    GATE_ARBITER_ESCALATION: "The Arbiter leaves this to you. What should happen next?",
+    GATE_ARBITER_NEEDS_OWNER: "Accept the Arbiter's ruling?",
+    GATE_ARBITER_UNREADABLE: "Relay could not act on the Arbiter's report. What should happen next?",
+    GATE_RISK_UNANSWERED: "Is this change risky? The Reviewer did not say.",
+    GATE_APPROVAL_OUTDATED: "The code changed after you approved it. Approve the new commit?",
+}
 
 
 def _not_waiting_sentence(status: dict, now: datetime) -> str:

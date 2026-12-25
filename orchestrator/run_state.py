@@ -392,7 +392,8 @@ def check_state_consistency(task_id: str, state: dict, artifact_phase: str, arti
         for p in artifact_phases_on_disk:
             if p not in seen_phases:
                 seen_phases.append(p)
-        missing = [p for p in expected_span if p not in seen_phases]
+        # The brief's sizing decides whether the others run; only these two always do.
+        missing = [p for p in expected_span if p not in seen_phases and p in ("builder", "reviewer")]
         if missing:
             warnings.append(
                 f"Artifacts span {artifact_phases_on_disk[0]}..{artifact_phases_on_disk[-1]} "

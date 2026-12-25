@@ -225,6 +225,43 @@ def test_override_cannot_replace_a_stale_approval(ledger, relay, repo, phase):
     assert ledger.execute("SELECT count(*) FROM v_human_signoffs").fetchone()[0] == 1
 
 
+def finalize_args(sha):
+    return ("finalize", "change", "--pr-number", "7", "--pr-url", "https://example.org/pull/7", "--merge-sha", sha)
+
+
+@pytest.mark.parametrize("variable, tool", [("CLAUDECODE", "Claude Code"), ("CODEX_THREAD_ID", "Codex"),
+                                            ("CODEX_SANDBOX", "Codex"), ("RELAY_SESSION", "Other tool")])
+def test_an_agents_override_is_not_a_sign_off(ledger, relay, repo, tmp_path, monkeypatch, variable, tool):
+    head = audit_ledger.current_head(repo)
+    monkeypatch.setenv(variable, tool)
+    db.record_approval(ledger, "change", phase="reviewer", next_phase="tester", method="override")
+    assert "relay approve change" in relay(*finalize_args(head), success=False)
+    relay("receipt", "change", "--output-dir", str(tmp_path / "before"))
+    before = (tmp_path / "before" / "receipt.md").read_text()
+    assert "None recorded." in before
+    assert f"{tool} moved the task to tester at {head}." in before
+
+    relay("approve", "change")
+    relay(*finalize_args(head))
+    relay("receipt", "change", "--output-dir", str(tmp_path / "after"))
+    assert f"(signoff), recorded in a {tool} session." in (tmp_path / "after" / "receipt.md").read_text()
+
+
+def test_an_agents_later_override_does_not_replace_the_sign_off(ledger, relay, repo, monkeypatch):
+    approved = audit_ledger.current_head(repo)
+    relay("approve", "change")
+    new = commit(repo, "after approval")
+    monkeypatch.setenv("CLAUDECODE", "1")
+    db.record_approval(ledger, "change", phase="reviewer", next_phase="tester", method="override")
+    refusal = relay(*finalize_args(new), success=False)
+    assert approved in refusal and new in refusal
+
+
+def test_an_override_in_a_plain_terminal_still_counts(ledger, relay, repo):
+    db.record_approval(ledger, "change", phase="reviewer", next_phase="done", method="override")
+    relay(*finalize_args(audit_ledger.current_head(repo)))
+
+
 def test_automatic_close_checks_live_head(ledger, relay, repo, tmp_path):
     relay("approve", "change")
     new = commit(repo, "before close")
@@ -267,7 +304,7 @@ def test_missing_checkout_refuses_release_and_keeps_last_approval(ledger, relay,
     relay("approve", "change")
     repo.rename(repo.with_name("moved-checkout"))
     assert "required" in relay("deploy", "change", "--deployed-sha", approved, success=False)
-    assert "Checkout HEAD is unknown" in relay("override", "change", "done", success=False)
+    assert "checkout is gone" in relay("override", "change", "done", success=False)
     row = ledger.execute("SELECT approval_sha, deployed_sha FROM v_change_audit").fetchone()
     assert tuple(row) == (approved, None)
 

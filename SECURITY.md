@@ -24,13 +24,13 @@ Please give a reasonable time to fix a problem before you disclose it publicly.
 
 ## Supported versions
 
-Only the latest release gets security fixes. Relay is at 0.1.x.
+Only the latest release gets security fixes. Relay is at 0.3.x.
 
 ## In scope
 
 Problems in the code and files this repository ships:
 
-- the orchestrator (`orchestrator/`) and the `relay` command, including the ledger, the JSON API and `relay decide`
+- the orchestrator (`orchestrator/`) and the `relay` command, including the ledger, the JSON API, `relay decide` and the dashboard (`docs/security.md` says what it protects)
 - `setup.sh` and the files it installs
 - the hook in `hooks/` that limits the read-only roles to writing their own report: any way around it is in scope
 - the role prompts in `agents/`, where a prompt itself tells a role to do something unsafe

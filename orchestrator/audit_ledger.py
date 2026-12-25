@@ -140,6 +140,19 @@ def current_head(path):
     return head if head and FULL_SHA.fullmatch(head) else None
 
 
+# What each tool sets in the shells it opens. RELAY_SESSION names any other tool.
+AGENT_SESSION_VARIABLES = (("CLAUDECODE", "Claude Code"), ("CODEX_THREAD_ID", "Codex"), ("CODEX_SANDBOX", "Codex"))
+
+
+def agent_session(env=None):
+    """The agent tool whose shell this command runs in, or None for a plain terminal. Self-reported, like the actor."""
+    env = os.environ if env is None else env
+    named = env.get("RELAY_SESSION", "").strip()
+    if named:
+        return named
+    return next((tool for variable, tool in AGENT_SESSION_VARIABLES if env.get(variable)), None)
+
+
 def identity(path):
     actor = os.environ.get("RELAY_ACTOR", "").strip()
     if not actor:

@@ -176,7 +176,7 @@ def _refuse_local_twin(repo_path, full_ref: str) -> None:
 def _kill_group(process: subprocess.Popen) -> None:
     try:
         os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):  # see agents._signal_group
         pass
     process.wait()
 
@@ -368,6 +368,14 @@ def _recorded(task_id: str, state: dict, config: dict) -> tuple[str | None, str]
     if not is_full_commit_id(commit) or not (ref is None or isinstance(ref, str)):
         return None
     return ref, commit
+
+
+def recorded_commit(task_id: str, state: dict | None, config: dict) -> str | None:
+    """The base commit last confirmed for the task, for a page that shows
+    the task and starts nothing. A step uses check_before_step instead,
+    which confirms it again."""
+    recorded = _recorded(task_id, state, config) if has_base(state) else None
+    return recorded[1] if recorded else None
 
 
 def record(task_id: str, state: dict, base: Base, commit: str, how: str, previous: str | None,

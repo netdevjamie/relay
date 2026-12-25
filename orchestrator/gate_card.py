@@ -14,6 +14,8 @@ close, where Markdown shows a role's link or image as the characters it is
 written in.
 """
 
+import hashlib
+import json
 import re
 import textwrap
 import unicodedata
@@ -21,14 +23,17 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+import audit_ledger
 import board_view
+import evidence
 import read_api
+import running
 import settings
 from printable import QUOTED_LIMIT, printable
 from read_api import GATE_TIME_LIMIT, GATE_WAITING_ON_OWNER, TaskNotFound
 from routing import (
     GATE_ARBITER_ESCALATION, GATE_ARBITER_UNREADABLE, GATE_DEPLOY_APPROVAL, GATE_DEPLOY_FLAG_MISSING,
-    GATE_RETRY_LIMIT, send_back_target,
+    GATE_APPROVAL_OUTDATED, GATE_RETRY_LIMIT, send_back_target,
 )
 from run_state import _is_agent_artifact, load_run_state
 from settings import ARBITER, PIPELINE_ORDER, _CLI_CMD
@@ -57,6 +62,10 @@ START_AGAIN_WORDS = "Start {role} again from the beginning. Recorded as an overr
 A_PHASE_YOU_NAME = "a phase you name (--to)"
 ACCEPT_AND_LOG_WORDS = ("Accept, record the {count} remaining findings as follow-ups in the "
                         "ledger, and {then}. Recorded as an approval of this step.")
+APPROVE_COMMIT_WORDS = ("Approve the commit the checkout holds now, and go on. Recorded as your approval of "
+                        "that commit.")
+APPROVE_COMMIT_HERE_WORDS = ("Approve the commit the checkout holds now, and stay at this question. The code changed "
+                             "after your last approval, so closing the task is refused until you do.")
 ASK_ARBITER_AGAIN_WORDS = "Run the Arbiter again from the start. Recorded as an override."
 # An escalation's choice: the Arbiter's words, then what Relay runs, in Relay's.
 ARBITER_OPTION_WORDS = "The Arbiter's option: {says} {runs}"
@@ -69,6 +78,7 @@ ACCEPTS = ("accept-and-log", "approve", "accept-close")
 
 # What a choice runs: the CLI command of the same name.
 OVERRIDE, SEND_BACK, ABORT, NOTE = "override", "send_back", "abort", "note"
+SIGN_OFF = "sign_off"  # `relay approve`, then `relay next`
 
 BRIEF = "brief.md"
 
@@ -169,12 +179,16 @@ def choices(status: dict, reports=None) -> list[Choice]:
     if kind == GATE_ARBITER_ESCALATION:
         staying, leaving = _arbiter_options(gate)
         offered += staying
-    if gate["approve_command"]:
+    if kind == GATE_APPROVAL_OUTDATED:
+        offered.append(Choice("approve-commit", APPROVE_COMMIT_WORDS, SIGN_OFF, (next_phase,)))
+    elif gate["approve_command"]:
         offered += _approvals(status, kind, next_phase, reports)
     if gate["send_back_command"]:
         role = next_phase if kind == GATE_RETRY_LIMIT else send_back_target(status["latest_step"]["phase"])
         offered.append(Choice("send-back", SEND_BACK_WORDS.format(role=board_view.role_title(role)),
                               SEND_BACK, (role,)))
+    if gate.get("outdated_approval"):
+        offered.append(Choice("approve-commit", APPROVE_COMMIT_HERE_WORDS, SIGN_OFF))
     if kind == GATE_ARBITER_UNREADABLE:
         offered.append(Choice("ask-arbiter-again", ASK_ARBITER_AGAIN_WORDS, OVERRIDE, (ARBITER,)))
     # One way to close on a card: move-to leaves out `done` where a close is offered.
@@ -198,6 +212,33 @@ def recommended_choice(status: dict, offered: list[Choice]) -> str | None:
     if recommends == "accept":
         return next((name for name in ACCEPTS if name in names), None)
     return recommends if recommends in names else None
+
+
+def _report_hash(task_dir: Path, name: str) -> str:
+    """Read as every reader of reports does: no link, no pipe, nothing over 1 MB."""
+    reader = board_view.read_task_file if name == BRIEF else board_view._read_report_file
+    text, too_large = reader(task_dir, name)
+    if text is None:
+        return "too large" if too_large else "unreadable"
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
+
+
+def seen_digest(status: dict) -> str:
+    """A short fingerprint of what the owner decides on: the step, the gate
+    and its reasons, every report on the task, Relay's latest test run, the
+    checkout's commit and what is uncommitted in it. A decision sent with it
+    is refused when any of them has changed since."""
+    latest = status["latest_step"] or {}
+    task_dir = settings.TASKS_DIR / status["task"]["task_id"]
+    folder = status["task"].get("worktree_path")
+    seen = {"task": status["task"]["task_id"], "status": status["task"]["status"],
+            "step": [latest.get("step"), latest.get("phase"), latest.get("verdict")],
+            "gate": status["gate"],
+            "reports": [[name, _report_hash(task_dir, name)] for name in _report_names(task_dir)],
+            "tests": status["test_runs"][-1] if status.get("test_runs") else None,
+            "commit": audit_ledger.current_head(folder),
+            "uncommitted": evidence.uncommitted_changes(Path(folder)) if folder and Path(folder).is_dir() else None}
+    return hashlib.sha256(json.dumps(seen, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
 def decided_words(choice: Choice, to_phase: str | None) -> str:
@@ -279,12 +320,24 @@ def waiting_lines(config: dict, now: datetime) -> list[str]:
     rows = [row for row in read_api.list_payload(config)["tasks"]
             if row["gate_state"] == GATE_WAITING_ON_OWNER]
     if not rows:
-        return [NOTHING_WAITING]
+        return wrapped([NOTHING_WAITING] + _standing_still_lines(config))
     lines = []
     for row in board_view._newest_first(rows, now):
         step = (row["latest_step"] or {}).get("step")
         lines += [row["task_id"], f"  {board_view.row_line(row, now)}", f"  Step {step}", ""]
-    return wrapped(lines[:-1])
+    return wrapped(lines[:-1] + _standing_still_lines(config))
+
+
+def _standing_still_lines(config: dict) -> list[str]:
+    lines = []
+    for row in read_api.list_payload(config)["tasks"]:
+        if row["gate_state"] not in _MAY_STAND_STILL:
+            continue
+        state = read_api.load_run_state(row["task_id"], config) or {}
+        still = why_it_stands_still(row["task_id"], row["latest_step"], state.get("worktree_path"), config)
+        if still:
+            lines += ["", row["task_id"], f"  Not moving. {still}"]
+    return lines
 
 
 def _findings_lines(findings: dict) -> list[str]:
@@ -322,8 +375,12 @@ def _choice_lines(task_id: str, status: dict, offered: list[Choice]) -> list[str
     if gate["kind"] == GATE_DEPLOY_FLAG_MISSING:
         guess = "yes" if status["task"]["deploy_intent"] else "no"
         lines.append(f"Moving on keeps the start-time guess: deploy={guess}.")
-    lines += ["", CommandLine(f"{_CLI_CMD} decide {task_id} <choice> "
-                              f"--step {status['latest_step']['step']} --gate {gate['kind']}")]
+    command = f"{_CLI_CMD} decide {task_id} <choice> --step {status['latest_step']['step']} --gate {gate['kind']}"
+    if any(choice.action == SIGN_OFF for choice in offered):
+        commit = audit_ledger.current_head(status["task"].get("worktree_path"))
+        lines += ["", f"The checkout is at commit {(commit or 'unknown')[:12]}. approve-commit approves that one only."]
+        command += f" --seen {seen_digest(status)}"
+    lines += ["", CommandLine(command)]
     return lines
 
 
@@ -338,6 +395,35 @@ def _headline(headline: str, latest: dict | None, reports) -> str:
     return quoted
 
 
+_MAY_STAND_STILL = (read_api.GATE_WAITING_ON_AGENT, read_api.GATE_READY)
+
+
+def why_it_stands_still(task_id: str, latest: dict | None, checkout: str | None, config: dict) -> str | None:
+    """Why a task that waits on a role gets nowhere, and what helps. None
+    when a role may well be at work on it."""
+    if any(process.task == task_id for process in running.alive_processes(settings.RELAY_HOME)):
+        return None
+    if checkout and not Path(checkout).is_dir():
+        return (f"Its checkout folder is gone, so no role can work on it. '{_CLI_CMD} resume {task_id}' says how "
+                f"to put it back.")
+    end = read_api.ended_roles(config, task_id).get((task_id, (latest or {}).get("step")))
+    if end is None or latest["verdict"] is not None:
+        return None
+    role = board_view.role_title(latest["phase"])
+    how = "was stopped before it finished" if end["stopped"] else "ended without leaving a report"
+    return f"{role} {how}. '{_CLI_CMD} run {task_id}' hands it the same step again."
+
+
+def _test_lines(status: dict) -> list[str]:
+    """Relay's own test run for the step, when it is not a plain pass: it
+    can be the reason the task stopped, and the report does not know it."""
+    latest = status["latest_step"] or {}
+    run = next((run for run in reversed(status.get("test_runs") or []) if run["step"] == latest.get("step")), None)
+    if run is None or (run["outcome"] == evidence.OUTCOME_PASSED and not evidence.needs_owner_confirmation(run)):
+        return []
+    return [f"Relay's own check: {evidence.summary(run)}"]
+
+
 def card_lines(task_id: str, config: dict, now: datetime) -> list[str]:
     """One task's gate card, as a code block (as_code_block). A task not
     waiting on the owner gets one sentence about where it is, and no choices."""
@@ -350,7 +436,9 @@ def card_lines(task_id: str, config: dict, now: datetime) -> list[str]:
     if latest:
         lines.append(f"Step {latest['step']}, {board_view.role_title(latest['phase'])}")
     if not view["waiting"]:
-        return as_code_block(wrapped(lines + ["", view["headline"]]))
+        still = (why_it_stands_still(task_id, latest, status["task"].get("worktree_path"), config)
+                 if status["gate"]["state"] in _MAY_STAND_STILL else None)
+        return as_code_block(wrapped(lines + ["", still or view["headline"]]))
     offered = choices(status, reports)
     recommended = recommended_choice(status, offered)
     if view["relay_warning"]:
@@ -363,6 +451,7 @@ def card_lines(task_id: str, config: dict, now: datetime) -> list[str]:
     headline_step = None if status["gate"]["kind"] == GATE_TIME_LIMIT else latest
     lines += [board_view.row_line(row_of(status), now),
               _headline(view["headline"], headline_step, reports)]
+    lines += _test_lines(status)
     lines += [RoleTextLine(printable(line, QUOTED_LIMIT)) for line in view.get("sizing_lines", [])]
     if view["capped"]:
         lines.append(f"{view['capped']['label']}: {view['capped']['sentence']}")

@@ -1,6 +1,6 @@
 # Examples
 
-Two things live here: a small app to try Relay on, and a brief to run against it. The README's quick start registers a copy of the app and starts that task.
+Two things live here: a small app to try Relay on, and a brief to run against it. To use them, copy the app somewhere of its own, make it a git repository, run `relay init` in it, and give the brief to `relay start` (`docs/commands.md`).
 
 ## `slugify/`: the sample app
 

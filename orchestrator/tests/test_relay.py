@@ -1,4 +1,4 @@
-"""Tests for orchestrator/relay.py: routing, state, frontmatter, naming, registry."""
+"""Tests for orchestrator/relay.py — routing, state, frontmatter, naming, registry."""
 
 import tempfile
 from pathlib import Path
@@ -40,7 +40,7 @@ from tests.hostile_yaml import (  # noqa: F401  (nothing_composed is a fixture)
 
 
 # ---------------------------------------------------------------------------
-# determine_next: the routing brain
+# determine_next — the routing brain
 # ---------------------------------------------------------------------------
 
 class TestDetermineNext:
@@ -266,7 +266,7 @@ class TestStateRoundTrip:
 
 
 # ---------------------------------------------------------------------------
-# artifact_name: base and retry variants
+# artifact_name — base and retry variants
 # ---------------------------------------------------------------------------
 
 class TestArtifactName:
@@ -300,7 +300,7 @@ class TestArtifactName:
 
 
 # ---------------------------------------------------------------------------
-# check_state_consistency: warn but don't crash
+# check_state_consistency — warn but don't crash
 # ---------------------------------------------------------------------------
 
 class TestStateConsistency:

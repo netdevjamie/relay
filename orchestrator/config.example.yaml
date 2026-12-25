@@ -1,11 +1,10 @@
-# Relay's own configuration. ./setup.sh copies this file to
-# orchestrator/config.yaml in the install when none is there, and never
+# Relay's own configuration. ./setup.sh copies this file to config.yaml in
+# Relay's folder (~/Projects/.relay) when none is there, and never
 # overwrites it after. A repo's profile cannot set anything here.
 
 # Where Relay keeps its record of every task. sqlite is the ledger, relay.db
-# in the install folder: it records every event, approval, note, test run and
-# sizing change. Run `relay recover --init` once to create it before the first
-# task. Unset or "files" means the legacy files backend (run.yaml in each task
+# in the same folder: it records every event, approval, note, test run and
+# sizing change. `relay init` in a project makes it. Unset or "files" means the legacy files backend (run.yaml in each task
 # folder, with no events and no test runs recorded).
 persistence_backend: sqlite
 
@@ -16,7 +15,7 @@ persistence_backend: sqlite
 max_retries: 2
 
 # Review loops on one plan before calling the Arbiter (default 2 when unset).
-# Set to 1 for one automatic fix round on highs before Arbiter/owner decides.
+# 1 gives a high-rated finding one automatic fix round before the Arbiter decides.
 review_loops_before_arbiter: 1
 
 # Which warning verdicts invoke the Arbiter:

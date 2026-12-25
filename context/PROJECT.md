@@ -84,7 +84,8 @@ rules, and the owner decides what matters.
 
 ## Where to read more
 
-- `README.md`: install and a five-minute walk-through.
+- `README.md`: install, the demo and a first task.
+- `docs/architecture.md`, `docs/security.md`, `docs/dashboard.md`.
 - `context/DECISIONS.md`: why things are the way they are.
 - `docs/json-api.md`: the read API (`relay status --json`, `relay list --json`).
 - `docs/profile.md`: the project profile.

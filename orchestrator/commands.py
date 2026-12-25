@@ -20,6 +20,8 @@ from pathlib import Path
 
 import arbiter
 import arbiter_record
+import audit
+import audit_ledger
 import awake
 import base_trust
 import board_view
@@ -29,8 +31,10 @@ import finding_origin
 import install
 import install_layout
 import migrate_legacy
+import practices
 import proto
 import read_only_ledger
+import registry
 import risk_hint
 import risk_record
 import running
@@ -325,6 +329,7 @@ def cmd_start(task_id: str, auto: bool, config: dict, deploy_intent: bool = Fals
         state["current_phase"] = first
         name = artifact_name(first, step, state)
         prompt = build_prompt(first, task_id, step, name, state=state, config=config)
+        agents.keep_prompt(task_id, step, prompt)  # first: a step in the ledger always has one to resume with
         dispatch_step(task_id, state, first, step, name, config)
         save_run_state(task_id, state, config)
 
@@ -616,6 +621,11 @@ def _read_latest_verdict(task_id: str, state: dict, config: dict) -> FinishedSte
     if not verdict and phase == ARBITER:
         return _stop_at_an_unreadable_arbiter(task_id, state, latest_path, config)
     if not verdict:
+        if not latest_path.exists():
+            print(f"No report yet: {gate_card.printable(phase)} has not written {gate_card.printable(latest_path.name)}.")
+            print(f"  If it is still working, wait for it. If it has ended, '{_CLI_CMD} resume {task_id}' hands "
+                  f"it the same step again.")
+            return 1
         valid = VALID_VERDICTS.get(phase, [])
         print(f"Warning: No verdict found in {gate_card.printable(latest_path.name)}")
         print(f"  The artifact may be missing YAML frontmatter.")
@@ -932,15 +942,12 @@ def _act_on_routing(task_id: str, state: dict, decision, finished: FinishedStep,
     `judgment` is what the report said of the sizing, when it was a
     judging role's. Returns the exit code: 0, or the next agent's when it
     is run and fails."""
-    if (decision.outcome in (ROUTE_COMPLETE, ROUTE_COMPLETE_SKIPPING_OPS) or
-            decision.next_phase == "ops" or decision.gate_kind == GATE_DEPLOY_APPROVAL):
-        if _stale_approval(task_id, config):
-            return 1
+    if read_api.reaches_a_release(decision) and _stale_approval(task_id, config):
+        return 1
     if decision.outcome == ROUTE_COMPLETE:
         _close(state)
         save_run_state(task_id, state, config)
-        print(f"\n  Workflow complete for {task_id}.")
-        print(f"  Fill out 99-final-human-notes.md to close out.")
+        _say_it_is_done(task_id, state)
         return 0
 
     if decision.redirected_to_tester:
@@ -955,7 +962,7 @@ def _act_on_routing(task_id: str, state: dict, decision, finished: FinishedStep,
         print(f"  To run ops anyway: relay override {task_id} ops")
         _close(state)
         save_run_state(task_id, state, config)
-        print(f"  Workflow complete. Fill out 99-final-human-notes.md.")
+        _say_it_is_done(task_id, state)
         return 0
 
     if decision.outcome in (ROUTE_OWNER_GATE, ROUTE_RETRY_LIMIT):
@@ -987,6 +994,14 @@ def _act_on_routing(task_id: str, state: dict, decision, finished: FinishedStep,
                           answers=answers, extra_prompt=extra_prompt,
                           security_beside=(auto and not owner_chose and finished.phase == "builder"
                                            and decision.next_phase == "reviewer"))
+
+
+def _say_it_is_done(task_id: str, state: dict) -> None:
+    print(f"\n  Done: {task_id} is complete. Relay does not merge or push.")
+    if state.get("branch"):
+        print(f"  The work is on branch {state['branch']}, in {state.get('worktree_path')}")
+        print(f"  Merge it the way your project does, for example: git merge {state['branch']}")
+    print(f"  What was checked and decided: {_CLI_CMD} status {task_id}, or '{_CLI_CMD} dashboard'")
 
 
 def _route_on_the_security_report(task_id: str, state: dict, beside, config: dict,
@@ -1201,6 +1216,7 @@ def _dispatch_next(task_id: str, state: dict, next_phase: str, *, test_run: dict
         prompt += owner_notes_prompt(task_id, config)
         prompt += _what_this_role_is_handed(task_id, state, next_phase, step, config)
         prompt += sizing_check
+        agents.keep_prompt(task_id, step, prompt)
         dispatch_step(task_id, state, next_phase, step, name, config)
         save_run_state(task_id, state, config)
         _record_the_arbiter_started(task_id, state, next_phase, step, name, config)
@@ -1268,8 +1284,7 @@ def cmd_status(task_id: str, config: dict):
     """Show current status of a task."""
     state = load_run_state(task_id, config)
     if not state:
-        print(f"No run state for {task_id}.")
-        return
+        raise TaskNotFound(f"No run state for {task_id}.")
 
     print(f"Task: {state.get('task_id', task_id)}")
     print(f"  Status: {state.get('status', 'unknown')}")
@@ -1480,15 +1495,20 @@ def _close(state: dict) -> None:
 
 
 def cmd_override(task_id: str, phase: str, config: dict, auto: bool = False,
-                 note: str | None = None, log_items: list[dict] | None = None) -> int:
+                 note: str | None = None, log_items: list[dict] | None = None,
+                 seen_head: str | None = None) -> int:
     """Manually set the next phase (human override). `note` is what the owner
     says while doing it: recorded with the approval and given to later agents.
     `log_items` are the findings the owner accepts and logs as follow-ups
     (only `relay decide ... accept-and-log` gives them), recorded first.
-    Returns the exit code."""
+    `seen_head` is the commit the owner decided on; at any other nothing is
+    recorded (db.CheckoutMoved). Returns the exit code."""
     state = load_run_state(task_id, config)
     if not state:
         print(f"No run state for {task_id}.")
+        return 1
+    if state.get("status") == "abandoned":
+        print(f"Task {task_id} was aborted, and an aborted task stays closed. Start a new one instead.")
         return 1
 
     allowed = PIPELINE_ORDER + ["done"]  # legacy phases are readable, not runnable
@@ -1513,12 +1533,12 @@ def cmd_override(task_id: str, phase: str, config: dict, auto: bool = False,
     # stopped phase's count starts again wherever the task goes.
     gate = read_api.read_gate(task_id, state, latest_step, config)
     return _override_into(task_id, state, phase, note, gate, config, auto, latest_step,
-                          log_items=log_items)
+                          log_items=log_items, seen_head=seen_head)
 
 
 def _override_into(task_id: str, state: dict, phase: str, note: str | None, gate: dict,
                    config: dict, auto: bool, latest_step: dict | None,
-                   log_items: list[dict] | None = None) -> int:
+                   log_items: list[dict] | None = None, seen_head: str | None = None) -> int:
     """The override itself, answering `gate` at `latest_step`: record that
     step's verdict if `relay next` has not, record the follow-ups the owner
     logged (`log_items`), record the override, start the counts the owner
@@ -1542,7 +1562,7 @@ def _override_into(task_id: str, state: dict, phase: str, note: str | None, gate
             _accept_test_command(task_id, state, phase, gate, config)
             db.record_approval(get_db_connection(), task_id, phase=state.get("current_phase"),
                                 next_phase=phase, method="override", note=note,
-                                stopped_phase=stopped_phase)
+                                stopped_phase=stopped_phase, seen_head=seen_head)
         elif note:
             print("  Warning: the files backend keeps no events, so this note is not recorded.")
         if stopped_phase:
@@ -1563,6 +1583,7 @@ def _override_into(task_id: str, state: dict, phase: str, note: str | None, gate
             prompt += _what_this_role_is_handed(task_id, state, phase, step, config)
             prompt += sizing_check
             state["status"] = "in_progress"
+            agents.keep_prompt(task_id, step, prompt)
             dispatch_step(task_id, state, phase, step, name, config)
             save_run_state(task_id, state, config)
             _record_the_arbiter_started(task_id, state, phase, step, name, config)
@@ -1664,6 +1685,7 @@ def _send_back(task_id: str, state: dict, latest_step: dict, rework_phase: str,
                               answers=answers)
         prompt += _sent_back_words(latest_step, ruled_on)
 
+        agents.keep_prompt(task_id, step, prompt)
         dispatch_step(task_id, state, rework_phase, step, name, config)
         save_run_state(task_id, state, config)
         _record_sent_back(task_id, config, phase, verdict, rework_phase, note)
@@ -1885,8 +1907,22 @@ def _offered_choice(task_id: str, status: dict, choice_name: str, step: int, gat
     return choice, ""
 
 
+def _sign_off_and_go_on(task_id: str, note: str | None, config: dict, auto: bool,
+                        seen_head: str | None = None) -> int:
+    """Approve the commit the checkout holds, as `relay approve` does, then route again."""
+    problem = audit.approve(get_db_connection(), task_id, seen_head)
+    if problem:
+        print(f"Not approved: {problem}")
+        return 1
+    if note:  # after the approval, so an approval refused leaves nothing behind
+        noted = cmd_note(task_id, config, note)
+        if noted:
+            return noted
+    return cmd_next(task_id, auto, config)
+
+
 def _apply(choice: gate_card.Choice, task_id: str, to_phase: str | None, note: str | None,
-           config: dict, auto: bool) -> int:
+           config: dict, auto: bool, seen_head: str | None = None) -> int:
     """The CLI command the choice is, called exactly as `relay` calls it,
     and its exit code. Abort takes no note, so a note given with it is
     recorded first, by `relay note`, and a note refused stops the abort."""
@@ -1896,7 +1932,9 @@ def _apply(choice: gate_card.Choice, task_id: str, to_phase: str | None, note: s
             return noted
     if choice.action == gate_card.OVERRIDE:
         return cmd_override(task_id, to_phase or choice.targets[0], config, auto, note=note,
-                            log_items=list(choice.logs) or None)
+                            log_items=list(choice.logs) or None, seen_head=seen_head)
+    if choice.action == gate_card.SIGN_OFF:
+        return _sign_off_and_go_on(task_id, note, config, auto, seen_head)
     if choice.action == gate_card.SEND_BACK:
         return cmd_send_back(task_id, config, auto, note=note)
     if choice.action == gate_card.ABORT:
@@ -1935,10 +1973,12 @@ def _one_decision_at_a_time(task_id: str, config: dict):
 
 
 def cmd_decide(task_id: str, choice_name: str, step: int, gate_kind: str, to_phase: str | None,
-               note: str | None, config: dict, auto: bool = False) -> int:
+               note: str | None, config: dict, auto: bool = False, seen: str | None = None) -> int:
     """Make one choice from a task's card, by its name, for the step and
     the kind of gate the card was for. It runs the same command the owner would type at the Mac,
     so the ledger gets the same events and Relay's checks are the same;
+    with `seen`, a fingerprint of what the owner was shown (gate_card.seen_digest),
+    it is refused when the report, the reasons or the commit changed since;
     then it prints back what was recorded. One decide at a time per task.
     Returns the exit code."""
     with _one_decision_at_a_time(task_id, config) as held:
@@ -1946,12 +1986,22 @@ def cmd_decide(task_id: str, choice_name: str, step: int, gate_kind: str, to_pha
             return _refuse(task_id, f"another decision on {task_id} is under way. Read the "
                                     f"card again once it is done.", config)
         status = read_api.status_payload(task_id, config)
+        seen_head = audit_ledger.current_head(status["task"].get("worktree_path"))
+        if seen is not None and seen != gate_card.seen_digest(status):
+            return _refuse(task_id, "something changed since you looked (the report, the reasons or "
+                                    "the commit). Read it again, then decide.", config)
         choice, why_not = _offered_choice(task_id, status, choice_name, step, gate_kind,
                                           to_phase, note)
         if choice is None:
             return _refuse(task_id, why_not, config)
+        if choice.action == gate_card.SIGN_OFF and seen is None:
+            return _refuse(task_id, "approve-commit is for the commit you were shown, so it needs the --seen "
+                                    "value from the card.", config)
         notes_before = len(read_owner_notes(task_id, config))
-        applied = _apply(choice, task_id, to_phase, note, config, auto)
+        try:
+            applied = _apply(choice, task_id, to_phase, note, config, auto, seen_head)
+        except db.CheckoutMoved as moved:
+            return _refuse(task_id, f"{moved}. Look at the new commit, then decide.", config)
         if applied:   # Relay's own refusal, already printed
             _print_lines(gate_card.card_lines(task_id, config, datetime.now()))
             return applied
@@ -2105,6 +2155,9 @@ def cmd_abort(task_id: str, config: dict) -> int:
     state = load_run_state(task_id, config)
     if not state:
         print(f"No run state for {task_id}.")
+        return 1
+    if state.get("status") == "completed":
+        print(f"Task {task_id} is already completed, so there is nothing to abort.")
         return 1
     state["status"] = "abandoned"
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -2294,42 +2347,21 @@ def _recover_with_decisions(db_path: Path, decisions_path: Path, apply: bool) ->
 
 def cmd_register(repo_path: str, alias: str | None = None) -> int:
     """Register a repository with relay. Returns the exit code."""
-    path = Path(repo_path).resolve()
+    path = Path(repo_path).expanduser().resolve()
     if not path.exists():
         print(f"Error: Path does not exist: {path}")
         return 1
     if not path.is_dir():
         print(f"Error: Path is not a directory: {path}")
         return 1
-
     alias = alias or path.name
-
-    # Load or create registry
-    registry = {}
-    if settings.REGISTRY_PATH and settings.REGISTRY_PATH.exists():
-        with open(settings.REGISTRY_PATH) as f:
-            registry = load_yaml(f.read()) or {}
-
-    repos = registry.get("repos", {})
-    repos[alias] = str(path)
-    registry["repos"] = repos
-
-    # Save registry
-    if settings.REGISTRY_PATH:
-        settings.REGISTRY_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with open(settings.REGISTRY_PATH, "w") as f:
-            f.write(dump_yaml(registry))
-    else:
-        print("Warning: No central install found. Cannot save registry.")
-        return 0
-
-    # Create .relay.yaml in target repo if missing
-    relay_yaml = path / ".relay.yaml"
-    if not relay_yaml.exists():
-        with open(relay_yaml, "w") as f:
-            f.write(dump_yaml({"alias": alias}))
-        print(f"  Created {relay_yaml}")
-
+    try:
+        created = registry.register(path, alias)
+    except registry.RegistryError as problem:
+        print(f"Error: {problem}")
+        return 1
+    if created:
+        print(f"  Created {path / registry.REPO_MARKER}")
     print(f"Registered: {alias} -> {path}")
     return 0
 
@@ -2390,10 +2422,19 @@ def cmd_profile(alias_or_path: str, as_json: bool) -> int:
         print(f"  ERROR: {gate_card.printable(problem, PROFILE_PROBLEM_PRINT_LIMIT)}")
     for concern in payload["warnings"]:
         print(f"  Warning: {gate_card.printable(concern, PROFILE_PROBLEM_PRINT_LIMIT)}")
+    for problem in payload["practices"]["problems"]:
+        print(f"  Warning: practice not used: {gate_card.printable(problem, PROFILE_PROBLEM_PRINT_LIMIT)}")
     if payload["valid"]:
         commands = payload["profile"]["commands"]
         print(f"  Valid. Test command: {commands['test']}")
         targets = [target["name"] for target in payload["profile"].get("deploy_targets") or []]
+        checks = [check["name"] for check in payload["profile"].get("checks") or []]
+        if checks:
+            print(f"  Checks before review: {', '.join(checks)}")
+        if payload["practices"]["used"]:
+            print(f"  Practices: {', '.join(payload['practices']['used'])}")
+        for path in practices.not_committed(Path(payload["repo_path"]), payload["practices"]["used"]):
+            print(f"  Not committed, so no role is given it yet: {gate_card.printable(path)}")
         print(f"  Deploy targets: {', '.join(targets) if targets else 'none'}")
     elif not payload["found"]:
         print(f"  Start from: {settings.VERSION_DIR / 'templates' / 'profile.yaml'}")

@@ -88,19 +88,19 @@ A test counts once it has been seen to fail for the reason its name gives; a tes
 
 ## The pass changes what blocks
 
-The plan states the task's pass. Apply it exactly:
+Apply the plan's pass:
 
-| Pass | Blockers | Readability and performance findings |
+| Pass | Blockers | Readability and performance |
 |---|---|---|
-| `work` | Bugs, missing or meaningless tests, security issues, unmet acceptance criteria, scope creep | Listed under "Polish later" (never under Warnings) so Relay can file a polish card |
-| `right` | Everything above, plus unreadable code, dead code, poor names, tangled structure | Readability findings are blockers; performance concerns are warnings unless measured |
-| `fast` | Everything in `right` (readability is still enforced), plus measured performance regressions | A performance-sensitive change with no benchmark is a warning marked "unverified", never silently dropped |
+| `work` | Bugs, missing/weak tests, security issues, unmet criteria, scope creep | Put under "Polish later" (never Warnings) for a follow-up card |
+| `right` | Above, plus unreadable or dead code, poor names, tangled structure | Readability blocks; unmeasured performance concerns are warnings |
+| `fast` | `right` plus measured performance regressions | Unbenchmarked performance-sensitive changes are warnings marked "unverified" |
 
-If the plan doesn't state a pass, review as `right` and flag the missing pass as a warning against the plan.
+With no Architect plan (`size: fix`, or `feature` straight from Designer), default to `right` with no warning. If a plan exists without a pass, review as `right` and warn against the plan.
 
-On any pass, code too tangled to judge for correctness is a correctness blocker, not a polish item.
+Code too tangled to judge for correctness blocks on any pass.
 
-"Polish later" items never count toward the verdict, and don't repeat them under Warnings. A `work` review whose only findings are polish items or notes is `approved`.
+"Polish later" items never affect the verdict or repeat under Warnings. A `work` review with only polish items or notes is `approved`.
 
 ## Severity
 

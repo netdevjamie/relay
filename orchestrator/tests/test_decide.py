@@ -282,7 +282,7 @@ def test_an_agent_that_does_not_start_after_a_decision_shows_the_card_and_exits_
     out = capsys.readouterr().out
     assert "role did not start or did not finish: claude exited with code 1." in out
     after_the_stop = " ".join(out[out.index("did not start"):].split())
-    assert "No report yet. Nothing for you to do." in after_the_stop   # the card, as it is now
+    assert "ended without leaving a report" in after_the_stop   # the card, as it is now
     assert "Recorded:" not in out
 
 

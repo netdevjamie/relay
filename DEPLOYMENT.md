@@ -19,7 +19,8 @@ reviewed, and modified, never the copies the install keeps under
    when uv made that venv), not from whatever `python3` is first on `PATH`,
    so an install keeps the Python, and so the SQLite, Relay already runs
    on. On a fresh install, or when the live interpreter does not run, it is
-   the `python3` that ran `./setup.sh`. The install prints which:
+   the Python that ran the installer: `python3`, or the first of `python3.14`
+   to `python3.11` when `python3` is older than 3.11. The install prints which:
    "`<id>` runs on Python 3.13.15 with SQLite 3.53.1 (...), built from the
    live version's interpreter.";
 2. checks that the new version starts (its `db` module imports with its own
@@ -85,7 +86,7 @@ time, with roles running in other sessions: nothing running is disturbed.
 
 **The backend, new and upgraded.** A new install's config is a copy of
 `orchestrator/config.example.yaml`, which sets `persistence_backend: sqlite`,
-and `relay recover --init` creates the ledger once (README, quick start). An
+and `relay init` creates the ledger the first time (README), as `relay recover --init` does alone. An
 install whose config has no `persistence_backend` line, such as one copied
 from an older example, stays on the legacy files backend after `./setup.sh`:
 Relay's own default is still `files`, and no install replaces the config. To

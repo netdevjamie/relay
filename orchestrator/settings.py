@@ -122,8 +122,15 @@ def load_config() -> dict:
     config = copy.deepcopy(DEFAULT_CONFIG)
     path = CONFIG_PATH if CONFIG_PATH.exists() else LEGACY_CONFIG_PATH
     if path.exists():
-        with open(path) as f:
-            user_config = load_yaml(f.read())
+        try:
+            user_config = load_yaml(path.read_text())
+        except (_yaml.YAMLError, ValueError, RecursionError) as problem:
+            where = getattr(problem, "problem_mark", None)
+            raise SystemExit(f"Error: {path} is not valid YAML" + (f" (line {where.line + 1})" if where else "") +
+                             ". Correct it, then try again.") from None
+        if not isinstance(user_config, dict):
+            raise SystemExit(f"Error: {path} must be a list of settings, one `name: value` a line. "
+                             f"Correct it, then try again.")
         # Shallow merge
         for k, v in user_config.items():
             if isinstance(v, dict) and k in config and isinstance(config[k], dict):

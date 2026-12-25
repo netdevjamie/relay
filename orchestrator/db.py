@@ -140,6 +140,12 @@ EVENT_TEST_RUN = "test_run"
 EVENT_TEST_COMMAND_ACCEPTED = "test_command_accepted"
 EVENT_SLEPT_DURING_STEP = "slept_during_step"
 EVENT_OWNER_NOTE = "owner_note"
+# `relay resume` or `relay run` handed the open step to its role, with the
+# prompt the step was given. Not an approval and not a new step (resume.py).
+EVENT_STEP_RESUMED = "step_resumed"
+# A role Relay started itself (--auto, run) ended: its exit code and how long
+# it ran. Whether it left a report is for the report to show.
+EVENT_ROLE_ENDED = "role_ended"
 # A role started under --auto ran past its time limit and was stopped (agents.py).
 EVENT_TIME_LIMIT_STOP = "time_limit_stop"
 # Security was run beside the Reviewer under --auto, and what Relay then did
@@ -206,6 +212,15 @@ class InvalidTransition(ValueError):
     addition to routing.py's own determine_next()/ROUTING logic -- it does not
     replace that logic, it backstops it at the point of writing.
     """
+
+
+class TaskAborted(Exception):
+    """The owner aborted the task, so nothing may move it: a command that was
+    already running when they did stops here, whatever it had read before."""
+
+
+class CheckoutMoved(Exception):
+    """An approval was about to be recorded for a commit the owner was not shown."""
 
 
 class DatabaseUnavailable(RuntimeError):
@@ -637,11 +652,10 @@ def connect(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
-# Pauses before each new try of a failed integrity probe, 0.75 seconds in
-# all. While another Relay process checkpoints its writes into the main
-# file, the probe can read a page mid-copy; on a ledger Relay's size a
-# checkpoint takes milliseconds, so a later try reads it whole. A file that
-# is really corrupt fails every try and is refused as before.
+# Pauses before each new try of a failed integrity check, 0.75 seconds in
+# all. A checkpoint can finish between the probe of the main file and the
+# look at the WAL, so a failure is tried again before it is believed. A
+# file that is really corrupt fails every try and is refused.
 _PROBE_RETRY_PAUSES = (0.05, 0.1, 0.2, 0.4)
 
 
@@ -658,17 +672,12 @@ def _probe_once(db_path: Path) -> tuple[str | None, sqlite3.Error | None]:
     the file will not change and skips that recovery machinery entirely,
     so a corrupt/unhealthy database is genuinely never mutated by this
     check. The price is that it takes no lock and ignores the WAL, so it
-    can meet a page another process is writing."""
+    can meet a page another process is writing: a failure here is not yet
+    proof of damage (see _probe_integrity)."""
     try:
         probe = sqlite3.connect(f"file:{db_path}?mode=ro&immutable=1", uri=True, timeout=5)
         try:
-            result = probe.execute("PRAGMA integrity_check").fetchone()[0]
-            if result == "ok":
-                free_pages = probe.execute("PRAGMA freelist_count").fetchone()[0]
-                total_pages = probe.execute("PRAGMA page_count").fetchone()[0]
-                if free_pages > total_pages:
-                    return "freelist count exceeds the database page count", None
-            return result, None
+            return read_only_ledger.health(probe), None
         finally:
             probe.close()
     except sqlite3.Error as error:
@@ -676,15 +685,20 @@ def _probe_once(db_path: Path) -> tuple[str | None, sqlite3.Error | None]:
 
 
 def _probe_integrity(db_path: Path) -> tuple[str | None, sqlite3.Error | None]:
-    """_probe_once until it passes or every pause in _PROBE_RETRY_PAUSES
-    has been waited out, and the last probe's outcome. Every try is the
-    same immutable probe, so retrying changes nothing on disk."""
-    for pause in _PROBE_RETRY_PAUSES:
+    """The ledger's health: the result of _probe_once, tried again after
+    each pause in _PROBE_RETRY_PAUSES while it fails.
+
+    A failed probe of the main file alone is settled by SQLite's own check
+    with the WAL included, when there is one: a page torn by a checkpoint,
+    running or cut short, is whole in the WAL. Nothing here changes the
+    main file or the WAL."""
+    for pause in (*_PROBE_RETRY_PAUSES, None):
         integrity, error = _probe_once(db_path)
-        if integrity == "ok":
-            return integrity, error
-        time.sleep(pause)
-    return _probe_once(db_path)
+        if integrity == "ok" or read_only_ledger.integrity_with_wal(db_path) == "ok":
+            return "ok", None
+        if pause is not None:
+            time.sleep(pause)
+    return integrity, error
 
 
 def connect_existing(db_path: Path, *, read_only: bool = False) -> sqlite3.Connection:
@@ -944,6 +958,8 @@ def update_task(conn: sqlite3.Connection, task_id: str, *, status: str | None,
         if before is None:
             raise ValueError(f"no such task: {task_id}")
         after_status = status or before["status"]
+        if before["status"] == "abandoned" and after_status != "abandoned":
+            raise TaskAborted(task_id)
         after_phase = current_phase or before["current_phase"]
         conn.execute(
             """UPDATE tasks SET repo=?, updated=?, status=?, current_phase=?,
@@ -1244,6 +1260,8 @@ def record_dispatch(conn: sqlite3.Connection, task_id: str, *, phase: str, step:
     _require_phase(phase)
     content_hash = _hash_file(task_dir / artifact_filename) if task_dir is not None else None
     with transaction(conn):
+        if conn.execute("SELECT 1 FROM tasks WHERE task_id=? AND status='abandoned'", (task_id,)).fetchone():
+            raise TaskAborted(task_id)
         head, actor = audit_ledger.capture(conn, task_id)
         conn.execute(
             """INSERT INTO steps (task_id, step, phase, verdict, artifact_filename,
@@ -1295,12 +1313,56 @@ def record_retry(conn: sqlite3.Connection, task_id: str, *, phase: str) -> None:
 # Approvals / worktree lifecycle -- thin event annotations, not new subsystems
 # ---------------------------------------------------------------------------
 
+# The approvals that say something about a commit. Not an override an agent's session
+# recorded: an agent moving a task between steps must not stand in for the owner. Not an
+# override out of the Designer's or Architect's step either: it accepts a brief or a plan, before
+# the code exists, unless it closes the task or sends it to Ops from there. Nor an override into the
+# Designer, Architect or Builder: that asks for work, and accepts none.
+_SIGN_OFF_EVENT = """(SELECT max(id) FROM events
+    WHERE task_id=t.task_id AND event_type='approval' AND NOT (json_valid(payload)
+        AND json_extract(CASE WHEN json_valid(payload) THEN payload END,'$.method') IS 'override'
+        AND (json_extract(CASE WHEN json_valid(payload) THEN payload END,'$.agent_session') IS NOT NULL
+             OR coalesce(json_extract(CASE WHEN json_valid(payload) THEN payload END,'$.next_phase'),'')
+                 IN ('designer','architect','builder')
+             OR (phase IN ('designer','architect') AND
+                 coalesce(json_extract(CASE WHEN json_valid(payload) THEN payload END,'$.next_phase'),'')
+                     NOT IN ('done','ops')))))"""
+_SIGN_OFF = f"""SELECT t.worktree_path, a.id, a.head_sha, t.last_head_sha
+    FROM tasks t LEFT JOIN events a ON a.id={_SIGN_OFF_EVENT} WHERE t.task_id=?"""
+
+# v_audit_exceptions compares the latest approval of any kind, so it calls each approved brief stale.
+# The view is part of the ledger's version, so what reads it puts the sign-off in its place here.
+AUDIT_EXCEPTIONS = f"""(SELECT task_id, kind, event_id, detail FROM v_audit_exceptions WHERE kind<>'stale_approval'
+    UNION ALL SELECT t.task_id, 'stale_approval', a.id, a.head_sha
+    FROM tasks t JOIN events a ON a.id={_SIGN_OFF_EVENT} WHERE a.head_sha<>t.last_head_sha)"""
+
+
+def _refusal_words(task_id, approved, head, path=None) -> str:
+    if path and not Path(path).is_dir():
+        return (f"The task's checkout is gone ({path}), so Relay cannot tell whether your approval still covers "
+                f"the code. relay resume {task_id} says how to put it back.")
+    return (f"Approval is for {approved or 'an unknown commit'}. Checkout HEAD is {head or 'unknown'}. "
+            f"Review the commit and run relay approve {task_id}.")
+
+
+def outdated_approval(conn, task_id) -> str | None:
+    """Why closing the task would be refused: its sign-off is for another commit than the
+    checkout holds. None when it would not be. Writes nothing."""
+    row = conn.execute(_SIGN_OFF, (task_id,)).fetchone()
+    if row is None:
+        return None
+    path, approval_id, approved, _ = row
+    if approval_id is None or (not path and not approved) or (path and not Path(path).is_dir()):
+        return None  # with no checkout there is nothing to approve; that is said on its own
+    head = audit_ledger.current_head(path)
+    return None if head and head == approved else _refusal_words(task_id, approved, head)
+
+
 def release_refusal(conn, task_id, *, required=False, identity=None):
-    """Compare a sign-off with the live checkout. Keep the first observation of a changed HEAD."""
+    """Compare a sign-off with the live checkout. Keep the first observation of a changed HEAD.
+    `required` refuses a task with no sign-off too."""
     with transaction(conn):
-        row = conn.execute("""SELECT t.worktree_path, a.id, a.head_sha, t.last_head_sha
-            FROM tasks t LEFT JOIN events a ON a.id=(SELECT max(id) FROM events
-            WHERE task_id=t.task_id AND event_type='approval') WHERE t.task_id=?""", (task_id,)).fetchone()
+        row = conn.execute(_SIGN_OFF, (task_id,)).fetchone()
         if row is None:
             return f"Unknown task: {task_id}"
         path, approval_id, approved, observed = row
@@ -1316,13 +1378,13 @@ def release_refusal(conn, task_id, *, required=False, identity=None):
             conn.execute("INSERT INTO events(task_id,event_type,head_sha,actor,payload,timestamp) "
                          "VALUES(?,?,?,?,?,?)", (task_id, "release_refused", head, actor,
                          json.dumps({"approval_id": approval_id}), _now()))
-        return (f"Approval is for {approved or 'an unknown commit'}. Checkout HEAD is {head or 'unknown'}. "
-                f"Review the commit and run relay approve {task_id}.")
+        return _refusal_words(task_id, approved, head, path)
 
 
 def record_approval(conn: sqlite3.Connection, task_id: str, *, phase: str,
                      next_phase: str | None, method: str, note: str | None = None,
-                     stopped_phase: str | None = None, identity=None) -> None:
+                     stopped_phase: str | None = None, identity=None,
+                     seen_head: str | None = None) -> None:
     """Record that a human approved a phase transition (relay override, or
     a completed human gate). This does not grant any authority itself -- it
     is a record of an authorization decision the human already made by
@@ -1335,13 +1397,30 @@ def record_approval(conn: sqlite3.Connection, task_id: str, *, phase: str,
     override is the owner's decision, so that phase's count starts again
     wherever the task goes (see get_retry_counts). The key is written only
     then, and a version from before it ignores it.
+
+    `via` names the front end that ran the command, when it was the dashboard.
+    `agent_session` is written when the command ran in an agent tool's
+    shell, because the actor is then the owner's Git name whoever typed it.
+    An override recorded there moves the task but is not a sign-off (see
+    release_refusal).
+
+    `seen_head` is the commit the owner was shown. An approval is of what
+    was seen, so any other commit there now raises CheckoutMoved.
     """
     details = {"next_phase": next_phase, "method": method, "note": note}
+    if os.environ.get("RELAY_VIA") == "dashboard":
+        details["via"] = "dashboard"
     if stopped_phase:
         details["stopped_phase"] = stopped_phase
+    session = audit_ledger.agent_session()
+    if session:
+        details["agent_session"] = session
     payload = json.dumps(details)
     with transaction(conn):
         head, actor = identity or audit_ledger.capture(conn, task_id)
+        if seen_head and head != seen_head:
+            raise CheckoutMoved(f"the checkout moved from {seen_head[:12]} to {(head or 'no commit')[:12]} "
+                                f"while this was being recorded")
         if identity and head:
             conn.execute("UPDATE tasks SET last_head_sha=? WHERE task_id=?", (head, task_id))
         conn.execute(
@@ -1423,6 +1502,36 @@ def record_slept_during_step(conn: sqlite3.Connection, task_id: str, *, phase: s
         conn.execute(
             "INSERT INTO events (task_id, event_type, phase, step, payload, timestamp) VALUES (?,?,?,?,?,?)",
             (task_id, EVENT_SLEPT_DURING_STEP, phase, step, json.dumps(sleep), _now()),
+        )
+
+
+def record_step_resumed(conn: sqlite3.Connection, task_id: str, *, phase: str, step: int,
+                        auto: bool) -> None:
+    """Record that a step still open was handed to its role from its kept
+    prompt. `agent_session` is written as record_approval writes it."""
+    details = {"auto": auto}
+    session = audit_ledger.agent_session()
+    if session:
+        details["agent_session"] = session
+    with transaction(conn):
+        conn.execute(
+            "INSERT INTO events (task_id, event_type, phase, step, payload, timestamp) VALUES (?,?,?,?,?,?)",
+            (task_id, EVENT_STEP_RESUMED, phase, step, json.dumps(details), _now()),
+        )
+
+
+def record_role_ended(conn: sqlite3.Connection, task_id: str, *, phase: str, step: int,
+                      exit_code: int, ran_seconds: int, stopped: bool = False) -> None:
+    """Record that a role Relay started has ended, so a step left without a
+    report is known to be stopped and not still at work. `stopped` when
+    `relay stop` ended it; how long it ran is then not known."""
+    details = {"exit_code": exit_code, "stopped": True} if stopped else {
+        "exit_code": exit_code, "ran_seconds": ran_seconds}
+    with transaction(conn):
+        conn.execute(
+            "INSERT INTO events (task_id, event_type, phase, step, payload, timestamp) VALUES (?,?,?,?,?,?)",
+            (task_id, EVENT_ROLE_ENDED, phase, step,
+             json.dumps(details), _now()),
         )
 
 
@@ -1616,6 +1725,17 @@ def get_events(conn: sqlite3.Connection, task_id: str) -> list[dict]:
             d["payload"] = _event_payload(task_id, r["event_type"], r["payload"])
         out.append(d)
     return out
+
+
+def approval_identities(conn: sqlite3.Connection, task_id: str) -> list[dict]:
+    """The commit and the name recorded with each of a task's approvals, in
+    the order get_events gives them. The name is the Git name or RELAY_ACTOR
+    of whoever ran the command: self-reported, never checked."""
+    if ledger_version(conn) < 2:
+        return []
+    return [{"commit": row[0], "actor": row[1]} for row in conn.execute(
+        "SELECT head_sha, actor FROM events WHERE task_id=? AND event_type=? ORDER BY id",
+        (task_id, EVENT_APPROVAL))]
 
 
 def _event_payload(task_id: str, event_type: str, payload: str):

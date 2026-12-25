@@ -37,6 +37,15 @@ commands:
 # then install what it needs itself.
 # test_clean_checkout: true
 
+# Checks Relay runs after the tests pass and before a review. The first that
+# fails goes back to the Builder. Relay reads this list at the task's base
+# commit, so a branch cannot drop one for its own run.
+# checks:
+#   - name: lint
+#     run: npm run lint
+#   - name: types
+#     run: npx tsc --noEmit
+
 # Path patterns to add to the sizing hint's risk categories (auth, input,
 # payments, schema, production_data, secrets, deploy). After each Builder
 # round Relay lists the changed paths that match, and the Reviewer judges

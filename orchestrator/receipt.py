@@ -8,11 +8,36 @@ import tempfile
 from pathlib import Path
 
 import audit_ledger
+import db
 from printable import printable
 
 
 def rows(conn, sql, task_id):
     return [dict(row) for row in conn.execute(sql, (task_id,))]
+
+
+def approvals(conn, task_id):
+    """Every recorded approval, each naming the agent tool whose session recorded it, if one did."""
+    found = rows(conn, "SELECT * FROM v_human_signoffs WHERE task_id=? ORDER BY id", task_id)
+    for approval in found:
+        payload = conn.execute("SELECT payload FROM events WHERE id=?", (approval["id"],)).fetchone()[0]
+        try:
+            details = json.loads(payload or "{}")
+        except (ValueError, RecursionError):
+            details = {}
+        approval["agent_session"] = details.get("agent_session") if isinstance(details, dict) else None
+    return found
+
+
+def is_agent_move(approval):
+    return approval["method"] == "override" and approval["agent_session"] is not None
+
+
+def approval_line(approval):
+    session = approval["agent_session"]
+    return (f"- {words(approval['timestamp'])}: {words(approval['actor'])} approved "
+            f"{words(approval['head_sha'])} ({words(approval['method'])})"
+            + (f", recorded in a {words(session)} session." if session else "."))
 
 
 def build(conn, task_id):
@@ -22,11 +47,11 @@ def build(conn, task_id):
     return {
         "schema_version": 1, "title": "PR Governance Receipt", "change": dict(change),
         "chain": audit_ledger.verify(conn),
-        "signoffs": rows(conn, "SELECT * FROM v_human_signoffs WHERE task_id=? ORDER BY id", task_id),
+        "signoffs": approvals(conn, task_id),
         "steps": rows(conn, """SELECT step, phase, verdict, artifact_filename, content_hash, head_sha, actor
                                FROM steps WHERE task_id=? ORDER BY step""", task_id),
         "events": rows(conn, "SELECT * FROM events WHERE task_id=? ORDER BY id", task_id),
-        "exceptions": rows(conn, """SELECT kind, event_id, detail FROM v_audit_exceptions
+        "exceptions": rows(conn, f"""SELECT kind, event_id, detail FROM {db.AUDIT_EXCEPTIONS}
                                     WHERE task_id=? ORDER BY event_id, kind, detail""", task_id),
     }
 
@@ -44,12 +69,18 @@ def markdown(data):
     for field in ("repo", "pr_number", "pr_url", "merge_sha", "merged_at", "deployed_sha",
                   "deployed_at", "head_sha", "test_sha", "test_outcome"):
         lines.append(f"- {field}: {words(change[field])}")
-    lines.extend(["", "## Human sign-offs", ""])
-    for signoff in data["signoffs"]:
-        lines.append(f"- {words(signoff['timestamp'])}: {words(signoff['actor'])} approved "
-                     f"{words(signoff['head_sha'])} ({words(signoff['method'])}).")
-    if not data["signoffs"]:
-        lines.append("No recorded sign-offs.")
+    lines.extend(["", "## Recorded approvals", "",
+                  "The names are what the command was given. Relay did not verify who ran it.", ""])
+    signoffs = [a for a in data["signoffs"] if not is_agent_move(a)]
+    moves = [a for a in data["signoffs"] if is_agent_move(a)]
+    lines.extend(map(approval_line, signoffs))
+    if not signoffs:
+        lines.append("None recorded.")
+    if moves:
+        lines.extend(["", "## Moved on by an agent session", "",
+                      "Each line is an override run in an agent's session. None of them counts as an approval.", ""])
+        lines.extend(f"- {words(a['timestamp'])}: {words(a['agent_session'])} moved the task to "
+                     f"{words(a['next_phase'])} at {words(a['head_sha'])}." for a in moves)
     lines.extend(["", "## Exceptions", ""])
     for item in data["exceptions"]:
         lines.append(f"- Event {item['event_id']}: {item['kind']}, {words(item['detail'])}")

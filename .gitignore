@@ -13,9 +13,6 @@ test-results/
 run.yaml
 .relay.yaml
 
-# Output of tools/review_prompt.py
-reviews/
-
 # OS
 .DS_Store
 

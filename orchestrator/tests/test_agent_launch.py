@@ -20,6 +20,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import agents
+import stop_signals
 import settings
 
 PROMPT = "the prompt"
@@ -28,7 +29,16 @@ TASK = "launched"
 
 def command_for(phase: str, config: dict) -> list[str]:
     launch = agents.launch_settings(phase, config)
-    return agents.claude_command(agents.AGENT_NAMES[phase], PROMPT, launch)
+    command = agents.claude_command(agents.AGENT_NAMES[phase], PROMPT, launch)
+    assert command[4] == PROMPT + agents.time_limit_note(launch)
+    command[4] = PROMPT  # the note has its own test
+    return command
+
+
+@pytest.mark.parametrize("seconds, said", [(900, "15 minutes"), (90, "90 seconds")])
+def test_a_role_is_told_when_relay_will_stop_it(seconds, said):
+    launch = agents.launch_settings("tester", {"roles": {"tester": {"timeout_seconds": seconds}}})
+    assert f"Relay stops you {said} after you start" in agents.claude_command("Tester", PROMPT, launch)[4]
 
 
 def flag_value(command: list[str], flag: str) -> str | None:
@@ -304,15 +314,15 @@ def test_relay_gets_its_own_handlers_back_after_a_time_limit_stop(monkeypatch):
 
     def stop(role):
         during_stop.append({number: signal.getsignal(number)
-                            for number in agents.STOP_IGNORES_SIGNALS})
+                            for number in stop_signals.STOP_IGNORES_SIGNALS})
 
-    before = {number: signal.getsignal(number) for number in agents.STOP_IGNORES_SIGNALS}
+    before = {number: signal.getsignal(number) for number in stop_signals.STOP_IGNORES_SIGNALS}
     monkeypatch.setattr(agents.subprocess, "Popen", PastItsLimit)
     monkeypatch.setattr(agents, "_stop_group", stop)
     try:
         assert agents.run_role(["claude"], None, 1).timed_out
         assert during_stop == [{number: signal.SIG_IGN for number in before}]
-        after = {number: signal.getsignal(number) for number in agents.STOP_IGNORES_SIGNALS}
+        after = {number: signal.getsignal(number) for number in stop_signals.STOP_IGNORES_SIGNALS}
         assert after == before, "a handler Relay had was not given back after the stop"
     finally:
         for number, handler in before.items():

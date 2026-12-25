@@ -462,7 +462,7 @@ def _unread_reports(phase: str, step: int, verdict: str) -> dict:
         "an unclosed fence": tagged + "\n```\nunclosed\n",
         "an all 4-column table": rated_text(phase, step, verdict, [("high", None, "Old row.")])
         + "\nPre-existing on main.\n",
-        "the CTC-style report": (FIXTURES / "tester-untagged-ctc-style.md").read_text(),
+        "the long-style report": (FIXTURES / "tester-untagged-long-style.md").read_text(),
     }
 
 

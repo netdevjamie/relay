@@ -123,6 +123,20 @@ def _without_the_sizing_upgrade(action: dict) -> tuple[list[dict], dict]:
     return events, status
 
 
+# (f) who recorded an approval, after the golden record: each approval of
+#     `relay status --json` and `gate-check --json` carries five more keys.
+#     The walk runs outside any agent session, so none names one.
+APPROVAL_KEYS = {"commit", "actor", "agent_session", "via", "provenance"}
+
+
+def _without_the_approval_keys(payload: dict) -> dict:
+    for approval in payload["approvals"]:
+        assert APPROVAL_KEYS <= set(approval)
+        assert (approval["provenance"], approval["agent_session"]) == ("unverified", None)
+    return {**payload, "approvals": [{key: value for key, value in approval.items() if key not in APPROVAL_KEYS}
+                                     for approval in payload["approvals"]]}
+
+
 def _a_builder_reported_ready(action: dict) -> bool:
     return any(event["event_type"] == db.EVENT_VERDICT_RECORDED and event["phase"] == "builder"
                and event["verdict"] == "ready-for-review" for event in action["events"])
@@ -147,8 +161,9 @@ def test_the_walk_matches_the_golden_record_except_the_listed_changes(tmp_path, 
         expected_status = {**then["status"], "schema_version": 5, "reroutes": [],
                            "history": [{**entry, "routed_as": None}
                                        for entry in then["status"]["history"]]}
-        assert status == expected_status, name
-        assert now["gate_check"] == {**then["gate_check"], "schema_version": 5}, name
+        assert _without_the_approval_keys(status) == expected_status, name
+        gate_check = _without_the_approval_keys(now["gate_check"])
+        assert gate_check == {**then["gate_check"], "schema_version": 5}, name
         assert now["run_yaml"] == _expected_run_yaml(then), name
         assert now["dispatched"] == then["dispatched"], name
         assert events == _expected_events(then), name

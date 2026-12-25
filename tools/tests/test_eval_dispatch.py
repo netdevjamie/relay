@@ -114,14 +114,16 @@ def test_a_file_that_is_not_a_whole_role_file_is_refused(text, why):
 
 def test_the_command_is_relays_with_the_isolation_options():
     command = dispatch.command_for("security", "THE PROMPT", Path("/somewhere/role.json"), None, None, 900)
-    assert command == ["claude", "--agent", "Checkout-Security", "--print", "THE PROMPT",
+    prompt = command[4]
+    assert prompt.startswith("THE PROMPT\n\nTIME LIMIT: Relay stops you 15 minutes after you start")
+    assert command == ["claude", "--agent", "Checkout-Security", "--print", prompt,
                        "--permission-mode", "bypassPermissions",
                        "--agents", "/somewhere/role.json", "--setting-sources", "",
                        "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
                        "--no-session-persistence"]
     named = dispatch.command_for("tester", "P", Path("r.json"), "a-model", "high", 900)
-    assert named[:9] == ["claude", "--agent", "Checkout-Tester", "--print", "P", "--model", "a-model",
-                         "--effort", "high"]
+    assert named[:4] == ["claude", "--agent", "Checkout-Tester", "--print"]
+    assert named[5:9] == ["--model", "a-model", "--effort", "high"]
 
 
 def test_no_eval_name_is_an_installed_roles_name():

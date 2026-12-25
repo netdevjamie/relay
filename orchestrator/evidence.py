@@ -28,6 +28,7 @@ from pathlib import Path
 import project_profile
 import scratch_checkout
 import seen_to_fail
+import stop_signals
 import test_harness
 from printable import printable
 
@@ -230,10 +231,17 @@ class TestRun:
     seen_to_fail_log: str | None = None
     # Why the harness files could not be checked, when they could not.
     harness_unchecked: str | None = None
+    # The base profile's checks that ran after the tests passed, in order:
+    # {"name", "command", "outcome", "exit_code", "duration_seconds", "log"}.
+    # A record has this key only when the base names checks.
+    checks: list[dict] | None = None
 
     def to_record(self) -> dict:
         """The record stored in the ledger: every field, in field order."""
-        return dataclasses.asdict(self)
+        record = dataclasses.asdict(self)
+        if self.checks is None:
+            del record["checks"]
+        return record
 
 
 def not_run(reason: str, commit: str | None = None) -> TestRun:
@@ -321,17 +329,23 @@ def _run_command(command: str, worktree: Path, log_path: Path, timeout_seconds: 
     with open(log_path, "wb") as log:
         # Python: start_new_session=True puts the shell and everything it
         #   starts in their own process group, so a timeout can stop them all.
-        process = subprocess.Popen(["sh", "-c", command], cwd=worktree, stdout=log,
-                                   stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                   start_new_session=True)
-        try:
-            exit_code = process.wait(timeout=timeout_seconds)
-            timed_out = False
-            if stop_leftovers and _group_is_running(process.pid):
+        # `relay stop` or a closed terminal ends Relay, not this group, so Relay stops it first.
+        with stop_signals.raised():
+            process = subprocess.Popen(["sh", "-c", command], cwd=worktree, stdout=log,
+                                       stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                       start_new_session=True)
+            try:
+                exit_code = process.wait(timeout=timeout_seconds)
+                timed_out = False
+                if stop_leftovers and _group_is_running(process.pid):
+                    _stop_group(process)
+            except subprocess.TimeoutExpired:
                 _stop_group(process)
-        except subprocess.TimeoutExpired:
-            _stop_group(process)
-            exit_code, timed_out = None, True
+                exit_code, timed_out = None, True
+            except BaseException:
+                stop_signals.ignore_from_here()
+                _stop_group(process)
+                raise
     _keep_end_of_log(log_path)
     return exit_code, timed_out
 
@@ -359,6 +373,8 @@ def _stop_group(process: subprocess.Popen) -> None:
     except ProcessLookupError:
         process.wait()
         return
+    except PermissionError:
+        pass  # macOS says this while a process that has ended is not collected yet
     deadline = time.monotonic() + TERM_GRACE_SECONDS
     while time.monotonic() < deadline:
         # Reap the shell once it exits: an unreaped shell still counts as
@@ -370,7 +386,7 @@ def _stop_group(process: subprocess.Popen) -> None:
         time.sleep(_GROUP_POLL_SECONDS)
     try:
         os.killpg(group, signal.SIGKILL)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         pass
     process.wait()
 
@@ -482,6 +498,7 @@ def run_tests(worktree: Path, log_path: Path, *, base_commit: str | None = None,
     run.counts = ran.counts
     _check_the_counts(run)
     _check_nothing_was_left_behind(run, worktree)
+    _run_the_checks(run, worktree, rules, log_path, timeout_seconds)
 
     if base_commit and run.outcome == OUTCOME_PASSED and run.tests_run:
         _compare_the_counts(run, worktree, base_setup, earlier_runs, log_path, timeout_seconds)
@@ -617,7 +634,41 @@ def _check_the_counts(run: TestRun) -> None:
                       f"{run.counts['skipped']} of them skipped).")
 
 
-def _check_nothing_was_left_behind(run: TestRun, worktree: Path) -> None:
+def _run_the_checks(run: TestRun, worktree: Path, rules, log_path: Path, timeout_seconds: int) -> None:
+    """Run the base profile's checks (a linter, a type checker, a build) at
+    the same commit, once the tests pass. The first that fails fails the
+    run, so what a command can find goes back to the Builder before a role
+    spends time on it. The branch's own list is not read: it could be
+    shorter. A check that leaves files behind fails like a test run that does."""
+    listed = rules.get("checks") if isinstance(rules, dict) else None
+    errors: list[str] = []
+    project_profile._check_checks({"checks": listed} if listed is not None else {}, errors)
+    if errors and not run.harness_unchecked:
+        # Left out without a word, the checks would be off and nobody would know.
+        run.harness_unchecked = f"the base's list of checks is not valid, so none ran: {errors[0]}"
+    if not listed or errors or run.outcome != OUTCOME_PASSED:
+        return
+    run.checks = []
+    for check in listed:
+        log = _log_beside(log_path, f"check-{check['name']}")
+        started = time.monotonic()
+        exit_code, timed_out = _run_command(check["run"], worktree, log, timeout_seconds)
+        outcome = OUTCOME_TIMED_OUT if timed_out else OUTCOME_PASSED if exit_code == 0 else OUTCOME_FAILED
+        run.checks.append({"name": check["name"], "command": check["run"], "outcome": outcome, "exit_code": exit_code,
+                           "duration_seconds": round(time.monotonic() - started, 1), "log": log.name})
+        if outcome == OUTCOME_PASSED:
+            _check_nothing_was_left_behind(run, worktree, f"The check '{check['name']}'")
+            if run.outcome == OUTCOME_PASSED:
+                continue
+        else:
+            how = f"was stopped after {timeout_seconds} seconds" if timed_out else f"exited {exit_code}"
+            run.outcome = OUTCOME_FAILED
+            run.reason = f"The tests passed, but the project's check '{check['name']}' {how}: {check['run']}"
+        run.log = log.name
+        return
+
+
+def _check_nothing_was_left_behind(run: TestRun, worktree: Path, who: str = "The test command") -> None:
     """The run must still describe a commit afterwards. Tests that rewrite
     tracked files, leave unignored output, or commit, break that. A run
     that already failed keeps that outcome; the extra problem is added to
@@ -625,9 +676,9 @@ def _check_nothing_was_left_behind(run: TestRun, worktree: Path) -> None:
     left_behind = uncommitted_changes(worktree)
     problem = None
     if head_commit(worktree) != run.commit:
-        problem = "The test command moved the branch to a different commit while it ran."
+        problem = f"{who} moved the branch to a different commit while it ran."
     elif left_behind:
-        problem = (f"The test command changed or created files that are not ignored: "
+        problem = (f"{who} changed or created files that are not ignored: "
                    f"{_listed(left_behind)}. Add generated files to .gitignore.")
     if problem:
         if run.outcome == OUTCOME_PASSED:
@@ -874,7 +925,10 @@ def _later_sentences(run: dict) -> list[str]:
     if run.get("clean_checkout"):
         sentences.append("Ran in a clean checkout")
     elif run.get("ignored_present"):
-        sentences.append(f"Ran with ignored files present: {listed_printable(run['ignored_present'])}")
+        sentences.append(f"Files git ignores were there when the tests ran: {listed_printable(run['ignored_present'])}")
+    if run.get("checks"):
+        sentences.append("Checks: " + ", ".join(f"{printable(check['name'], 40)} {check['outcome'].replace('_', ' ')}"
+                                                for check in run["checks"]))
     seen = seen_to_fail_line(run)
     if seen:
         sentences.append(seen)

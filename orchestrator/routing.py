@@ -175,6 +175,7 @@ GATE_ARBITER_ESCALATION = "arbiter_escalation"    # the Arbiter asks the owner t
 GATE_ARBITER_NEEDS_OWNER = "arbiter_needs_owner"  # the Arbiter's ruling needs the owner's yes
 GATE_ARBITER_UNREADABLE = "arbiter_unreadable"    # Relay could not act on the Arbiter's report
 GATE_RISK_UNANSWERED = "risk_unanswered"          # the Reviewer did not answer the sizing hint
+GATE_APPROVAL_OUTDATED = "approval_outdated"      # you approved another commit than the one that would close
 
 # HIGH_VERDICTS and WARNING_VERDICTS live in arbiter.py and are imported
 # above by name, so modules that read them from here keep working.
@@ -190,7 +191,7 @@ PHASES_FIXED_BY_BUILDER = ("reviewer", "tester", "security", ARBITER)
 # work to accept or reject, or a limit on rounds stopped the task.
 SEND_BACK_GATE_KINDS = (GATE_APPROVAL, GATE_OWNER_DECISION, GATE_RETRY_LIMIT, GATE_FIX_ROUNDS,
                         GATE_ARBITER_ESCALATION, GATE_ARBITER_NEEDS_OWNER, GATE_ARBITER_UNREADABLE,
-                        GATE_RISK_UNANSWERED)
+                        GATE_RISK_UNANSWERED, GATE_APPROVAL_OUTDATED)
 
 # Where a move-on that needs the owner would close the task.
 _CLOSING_OUTCOMES = (ROUTE_COMPLETE, ROUTE_COMPLETE_SKIPPING_OPS)

@@ -177,13 +177,21 @@ def _matches_listed(path: str, pattern: str) -> bool:
     return fnmatchcase(posixpath.basename(path), pattern)
 
 
+def _check_commands(base_data) -> list[list[str]]:
+    listed = base_data.get("checks") if isinstance(base_data, dict) else None
+    return [command_tokens(check["run"]) for check in (listed if isinstance(listed, list) else [])
+            if isinstance(check, dict) and isinstance(check.get("run"), str)]
+
+
 def harness_rule(worktree: Path, fork: str, base_command: str | None, base_data) -> IsHarness:
     """The test "is this path part of the harness?", decided from the fork
     commit and the base's profile only."""
     folders = _folders_at(worktree, fork)
     tokens = command_tokens(base_command or "")
     # Everything is casefolded, both sides, so a name matches in any case.
-    named = {path.casefold() for path in _named_paths(tokens) if path not in folders}
+    # A file one of the base's checks runs counts as well: emptied, the check would pass.
+    named = {path.casefold() for command in [tokens, *_check_commands(base_data)]
+             for path in _named_paths(command) if path not in folders}
     shadowing = {module.casefold() for module in _shadowing_modules(tokens)}
     runner_config = [pattern.casefold() for pattern in DEFAULT_RUNNER_CONFIG]
     patterns = [pattern.casefold() for pattern in listed_patterns(base_data)]

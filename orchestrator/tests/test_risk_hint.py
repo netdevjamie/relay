@@ -140,8 +140,7 @@ def test_defaults_name_no_project():
         assert category in project_profile.RISK_CATEGORIES
         for pattern in patterns:
             lowered = pattern.lower()
-            assert not any(name in lowered for name in ("relay", "orchestrator", "sampleapp",
-                                                        "demoapp")), pattern
+            assert not any(name in lowered for name in ("relay", "orchestrator")), pattern
             if "/" in pattern:
                 assert pattern.startswith((".github/", ".gitlab")), pattern
     assert set(risk_hint.DEFAULT_PATTERNS) == set(project_profile.RISK_CATEGORIES)

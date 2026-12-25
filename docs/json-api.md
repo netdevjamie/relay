@@ -121,6 +121,7 @@ The gate says whether the task can move on. It is worked out by the same routing
 | `arbiter_needs_owner` | The Arbiter's ruling needs the owner's yes: a move-on while Security has reported a high since the latest Builder step or Relay's latest test run did not pass, a move-on that would close the task (`next_phase` `done`) or reach Ops (`next_phase` `ops`), or a second re-plan on the task (`next_phase` the re-plan's target). `gate.arbiter.needs_owner_because` says which, in Relay's words. | `relay override <task> <next_phase>` |
 | `arbiter_unreadable` | Relay could not act on the Arbiter's report: missing, no readable frontmatter, a verdict outside the calls open in its situation, a re-plan target other than the Architect or Designer, a targeted round with no fix list, or an escalation missing its parts. `reason` says which in one line. Nothing moved. For a missing report this gate is shown only once `relay next` has looked; before that the step reads `waiting_on_agent`. | `null` |
 | `risk_unanswered` | The Reviewer had to answer the sizing hint and did not: the hint matched on a task sized `risky: no`, and its report's frontmatter has no `sizing: raise` or `sizing: keep`, an answer Relay cannot read, a keep with no `sizing_reason`, a raise that names nothing Relay can raise, or a raise that leaves the task `risky: no` (a raise of the size alone). `reason` says which. `next_phase` is where the report would otherwise have gone. The owner approves, sends it back, or re-sizes the task with `relay resize` and runs `relay next`. (Added 2026-11-20; a new kind, so no version change.) | `relay override <task> <next_phase>` |
+| `approval_outdated` | The task would finish or reach a deploy, and the code changed after you signed it off. `next_phase` is where it would go. The owner looks at the new commit and approves it, or sends it back. (Added in 0.3.0; a new kind, so no version change.) | `relay approve <task>` |
 | `time_limit` | A role Relay started under `--auto` ran past its time limit and was stopped (2 hours unless Relay's config says otherwise). `status` is `blocked`. Nothing moves past the step, even when the stopped role left a report with a verdict. `next_phase` is the stopped phase. The owner starts it again (`relay override <task> <next_phase>`), moves the task with `relay override`, or aborts. | `null` |
 | `blocked` | The task's `status` is `blocked` and neither limit is why: it is paused. The owner decides how to continue (`relay override`, `relay abort`). | `null` |
 
@@ -130,7 +131,10 @@ The gate says whether the task can move on. It is worked out by the same routing
 `fix_rounds` (added 2026-10-14) is in the gate only at a `fix_rounds` gate left standing from before the Arbiter (since version 4; before, also at a `retry_limit` gate the tripwire shared). It is `{ "count", "lines" }`: `count` is the number of fix rounds, and `lines` is one sentence for people saying how many have run and that the latest report still asks for fixes (since version 3; before, a line per round named the highs its reports held).
 
 
-`send_back_command` is set at `approval`, `owner_decision`, `risk_unanswered` and the three `arbiter_` gates, where there is finished work to accept or reject (from an Arbiter's step it goes to the Builder), and at a `retry_limit` or `fix_rounds` gate, where it runs one more round in `next_phase`. It is `null` everywhere else; `relay send-back` refuses anywhere it is not offered. At an `approval` gate the owner has two answers. `approve_command` accepts the work and moves on. `send_back_command` returns it for more work: to the Builder when the Reviewer, Tester or Security raised something, otherwise to the phase that wrote it (a brief to the Designer, a plan to the Architect). `send_back_recommended` is `true` only at a warnings gate left standing from before the Arbiter (version 4); no stop Relay makes now sets it. Sending back is recorded in the ledger as its own event, never as an approval. It is the owner's decision, so the limit never refuses it, it is not counted in `retries`, and it sets the count for the phase the work goes to back to 0. An optional note for the next agent goes on the command line: `relay send-back <task> --note "what to change"`.
+`outdated_approval` (0.3.0) is in the gate of `relay status` only, when you approved code that has changed since: some answers there would close the task, and closing is refused until you approve the new commit. It is a sentence for people.
+
+
+`send_back_command` is set at `approval`, `owner_decision`, `risk_unanswered`, `approval_outdated` and the three `arbiter_` gates, where there is finished work to accept or reject (from an Arbiter's step it goes to the Builder), and at a `retry_limit` or `fix_rounds` gate, where it runs one more round in `next_phase`. It is `null` everywhere else; `relay send-back` refuses anywhere it is not offered. At an `approval` gate the owner has two answers. `approve_command` accepts the work and moves on. `send_back_command` returns it for more work: to the Builder when the Reviewer, Tester or Security raised something, otherwise to the phase that wrote it (a brief to the Designer, a plan to the Architect). `send_back_recommended` is `true` only at a warnings gate left standing from before the Arbiter (version 4); no stop Relay makes now sets it. Sending back is recorded in the ledger as its own event, never as an approval. It is the owner's decision, so the limit never refuses it, it is not counted in `retries`, and it sets the count for the phase the work goes to back to 0. An optional note for the next agent goes on the command line: `relay send-back <task> --note "what to change"`.
 
 `review_loops` (version 4) is in the gate only at a `retry_limit` gate where the limit stopped a route the Arbiter would otherwise have taken: the number of review loops on the current plan (Builder steps that followed a Reviewer, Tester or Security report since the latest re-plan). Such a stop recommends nothing.
 
@@ -148,7 +152,13 @@ The newest step, or `null` if the task has none. `verdict` is `null` until the a
 
 ### `approvals`
 
-Owner approvals recorded in the ledger, oldest first: `{ "phase", "next_phase", "method", "note", "timestamp" }`. `note` is what the owner said while approving, or `null`. `phase` is the phase the task was in when the owner approved; `method` is how: `override`, or, in a ledger from before 2026-11-07, `go-on` or `pause` at a process audit's gate (with `phase` `auditor`). Neither `go-on` nor `pause` sets a count back. This is a record of what the owner did; it does not yet tie an approval to a commit or a deploy target.
+What was recorded as an approval in the ledger, oldest first: `{ "phase", "next_phase", "method", "note", "timestamp", "commit", "actor", "agent_session", "via", "provenance" }`.
+
+- `phase` is the phase the task was in; `method` is how it was recorded: `override`, or, in a ledger from before 2026-11-07, `go-on` or `pause` at a process audit's gate (with `phase` `auditor`). Neither `go-on` nor `pause` sets a count back. `note` is what was said with it, or `null`.
+- `commit` is the task's commit at that moment, or `null` in older records.
+- `actor` is the name the command was given or found in git. It is self-reported.
+- `agent_session` names the agent whose session ran the command, or is `null`. `via` is `dashboard` when it came from the page, else `null`.
+- `provenance` is `agent_session` or `unverified`. There is no third value: Relay does not check who ran a command (`docs/security.md`).
 
 ## `relay.status`
 
@@ -287,6 +297,7 @@ Runs recorded by a Relay with the harness checks also have the keys below, after
 - `seen_to_fail`: `null`, or the result of running the branch's new or changed test files at the base: `status` (`checked` or `could_not_check`), `reason`, the counts `failed`, `passed`, `did_not_run` and `could_not_check`, `passed_names`, `cases` (each `{"test", "result", "why"}`, at most 200) and `base_commit`. It never changes the gate.
 - `base_log` and `seen_to_fail_log`: file names in the task folder for those extra runs' output, or `null`.
 - `harness_unchecked`: why Relay could not tell which harness files the branch changed (the commit where it left its base cannot be found, as for a branch with no history shared with it, or git could not list its changes, or the profile at the base commit Relay confirmed for the task could not be read), or `null`. A passing run with it set waits at an `approval` gate until the owner has accepted that commit.
+- `checks`: only in a run whose base names `checks`, in the order they ran: `{ "name", "command", "outcome", "exit_code", "duration_seconds", "log" }`. `outcome` is `passed`, `failed` or `timed_out`. A failed one makes the run `failed` with `exit_code` 0, the tests' own.
 
 One thing a gate cannot know in advance: while a Builder or Tester verdict is waiting to be picked up, the gate may read `ready` with the next phase the verdict points to. `relay next` runs the tests first, and a run that does not pass sends the task back to the Builder instead.
 
@@ -306,9 +317,12 @@ One thing a gate cannot know in advance: while a Builder or Tester verdict is wa
   "valid": false,
   "errors": ["commands.test is required: the command that runs this repo's tests."],
   "warnings": [],
-  "profile": { "schema_version": 1, "commands": {} }
+  "profile": { "schema_version": 1, "commands": {} },
+  "practices": { "used": [".relay/practices/queries.md"], "problems": [] }
 }
 ```
+
+`practices` lists the files in `.relay/practices/` as committed in that checkout, and why any is not used. A task reads them at its base commit.
 
 `ok` is `true` whenever the question could be answered, including for a missing or invalid profile; read `valid`. The exit code is 0 only when `valid` is `true`. `profile` is the file's content as written, or `null` when it is missing or not a mapping. Don't act on `profile` unless `valid` is `true`.
 

@@ -26,7 +26,7 @@ PID_FILE = ".awake.pid"
 
 
 def available() -> bool:
-    return sys.platform == "darwin" and shutil.which("caffeinate") is not None
+    return os.environ.get("RELAY_KEEP_AWAKE") != "0" and sys.platform == "darwin" and shutil.which("caffeinate") is not None
 
 
 def hold(task_dir: Path, seconds: int) -> bool:

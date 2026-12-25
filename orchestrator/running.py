@@ -44,6 +44,7 @@ class Process(NamedTuple):
     version: str
     command: str
     started_at: str
+    task: str | None = None  # the task the command works on; None when it names none
 
     def describe(self) -> str:
         return f"relay {self.command or '(no command)'} (process {self.pid}) on {self.version}"
@@ -83,6 +84,26 @@ def _safe_command(arguments: list[str]) -> str:
     return command if command.replace("-", "").isalnum() and len(command) <= 32 else ""
 
 
+# The commands whose first argument is a task id. For any other command the
+# argument can be a path or a note, which is never kept.
+_TASK_COMMANDS = frozenset({"new", "start", "next", "run", "resume", "override", "send-back", "decide"})
+_TASK_ID_LIMIT = 200
+
+
+def _named_task(arguments: list[str]) -> str | None:
+    """The task a command works on, when it names one a file could be named
+    after. The dashboard reads it to tell a running task from a stale one."""
+    if len(arguments) < 2 or arguments[0] not in _TASK_COMMANDS:
+        return None
+    return _task_or_none(arguments[1])
+
+
+def _task_or_none(text) -> str | None:
+    if not isinstance(text, str) or len(text) > _TASK_ID_LIMIT or not _is_plain_name(text):
+        return None
+    return text if text.isprintable() and not text.startswith("-") else None
+
+
 @contextmanager
 def this_process_recorded(relay_home: Path, version_id: str | None, arguments: list[str]):
     """Record this process under `running/` for the body. The record is
@@ -96,7 +117,7 @@ def this_process_recorded(relay_home: Path, version_id: str | None, arguments: l
     if relay_home.is_dir():
         try:
             record, descriptor = _make_record(relay_home, version_id or CHECKOUT,
-                                              _safe_command(arguments))
+                                              _safe_command(arguments), _named_task(arguments))
         except OSError as problem:
             print(f"Relay could not record this process under {running_dir(relay_home)} "
                   f"({problem}); an install during this command will not know it is running.",
@@ -110,7 +131,8 @@ def this_process_recorded(relay_home: Path, version_id: str | None, arguments: l
             os.close(descriptor)
 
 
-def _make_record(relay_home: Path, version: str, command: str) -> tuple[Path, int]:
+def _make_record(relay_home: Path, version: str, command: str,
+                 task: str | None = None) -> tuple[Path, int]:
     folder = running_dir(relay_home)
     folder.mkdir(mode=0o700, exist_ok=True)
     name = f"{os.getpid()}-{secrets.token_hex(6)}"
@@ -120,6 +142,8 @@ def _make_record(relay_home: Path, version: str, command: str) -> tuple[Path, in
         fcntl.flock(descriptor, fcntl.LOCK_EX)
         content = {"version": version, "pid": os.getpid(), "command": command,
                    "started_at": install_layout.utc_text(datetime.now().astimezone())}
+        if task:
+            content["task"] = task  # a version from before this key passes over it
         os.write(descriptor, json.dumps(content).encode())
         final = folder / f"{name}{RECORD_SUFFIX}"
         os.rename(hidden, final)
@@ -175,7 +199,8 @@ def _parse_record(content: bytes) -> Process | None:
         return None
     command = data.get("command") if isinstance(data.get("command"), str) else ""
     started_at = data.get("started_at") if isinstance(data.get("started_at"), str) else ""
-    return Process(pid, version, _safe_command([command]), started_at[:20])
+    return Process(pid, version, _safe_command([command]), started_at[:20],
+                   _task_or_none(data.get("task")))
 
 
 # ---------------------------------------------------------------------------
@@ -186,6 +211,7 @@ _LATEST_STEPS = """
 SELECT task_id, step, phase, verdict, artifact_filename, created_at
 FROM steps AS outer_step
 WHERE step = (SELECT MAX(step) FROM steps WHERE task_id = outer_step.task_id)
+  AND task_id NOT IN (SELECT task_id FROM tasks WHERE status = 'abandoned')
 """
 
 
