@@ -240,7 +240,7 @@ def test_changes_requested_with_a_raise_sends_back_then_approval_goes_to_the_tes
     assert phase_now("again", config) == "tester"
 
 
-def test_after_a_risky_raise_no_tests_no_longer_stops_for_the_owner(config, worktree, launched):
+def test_after_a_risky_raise_a_build_with_no_tests_still_stops_for_the_owner(config, worktree, launched):
     at_the_reviewer("no-tests", config, worktree)
     not_run = {"outcome": "not_run", "reason": "no test command"}
     state = run_state.load_run_state("no-tests", config)
@@ -251,7 +251,7 @@ def test_after_a_risky_raise_no_tests_no_longer_stops_for_the_owner(config, work
     next_("no-tests", config)
     after = routing.decide_routing(state, "builder", "ready-for-review", config,
                                    sizing=sizing.read_sizing("no-tests", config), test_run=not_run)
-    assert (after.outcome, after.next_phase) == (routing.ROUTE_ADVANCE, "reviewer")
+    assert (after.outcome, after.next_phase) == (routing.ROUTE_OWNER_GATE, "reviewer")
 
 
 def test_a_lowering_in_a_report_is_refused_and_noted(config, worktree, launched):

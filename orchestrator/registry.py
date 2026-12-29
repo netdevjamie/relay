@@ -16,6 +16,7 @@ import settings
 # An alias is typed on a command line and shown in every list.
 ALIAS = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 REPO_MARKER = ".relay.yaml"
+TEST_SETUPS = "test_setups"
 
 
 class RegistryError(Exception):
@@ -91,3 +92,21 @@ def register(folder: Path, alias: str, may_move: bool = True) -> bool:
     with open(marker, "x") as file:
         file.write(settings.dump_yaml({"alias": alias}))
     return True
+
+
+def test_setup_of(alias: str) -> dict:
+    """What the owner recorded about this project's tests (repo_tests.py
+    says what that holds), {} when there is nothing usable."""
+    setups = _read().get(TEST_SETUPS)
+    record = setups.get(alias) if isinstance(setups, dict) else None
+    return record if isinstance(record, dict) else {}
+
+
+def record_test_setup(alias: str, record: dict) -> None:
+    """Keep what the owner recorded beside the project's folder. Relay's
+    older versions read `repos` and keep the rest of the file as it is."""
+    with _one_writer():
+        data = _read()
+        setups = data.get(TEST_SETUPS)
+        data[TEST_SETUPS] = {**(setups if isinstance(setups, dict) else {}), alias: record}
+        _write(data)

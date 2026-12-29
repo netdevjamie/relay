@@ -34,6 +34,9 @@ from tests.hostile_yaml import (  # noqa: F401  (nothing_composed is a fixture)
     BAD_VALUE_NAMES, BAD_VALUES, SECURITYS_MERGE_KEYS, nothing_composed,
 )
 
+# What these tests look at is not the stop for a build with no tests run.
+pytestmark = pytest.mark.usefixtures("no_checkout_no_tests")
+
 
 @pytest.fixture(autouse=True)
 def _configure_db():

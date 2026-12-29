@@ -181,15 +181,24 @@ def test_a_brief_that_deploys_sets_the_deploy_intent(config):
     assert read_api.status_payload("ships", config)["task"]["deploy_intent"] is True
 
 
-def test_work_that_is_not_risky_stops_when_relay_ran_no_tests():
+def test_a_build_relay_ran_no_tests_on_stops_for_the_owner_whatever_the_risk():
     not_run = {"outcome": "not_run", "reason": "no profile"}
     decision = routing.decide_routing({"history": []}, "builder", "ready-for-review", NO_GATES,
                                       sizing=FEATURE_SAFE, test_run=not_run)
     assert (decision.outcome, decision.next_phase) == (routing.ROUTE_OWNER_GATE, "reviewer")
-    assert "Relay ran no tests" in decision.reason
+    assert "Relay ran no tests (no profile) and no Tester will, so the owner decides" in decision.reason
     risky = routing.decide_routing({"history": []}, "builder", "ready-for-review", NO_GATES,
                                    sizing=FEATURE_RISKY, test_run=not_run)
-    assert risky.outcome == routing.ROUTE_ADVANCE
+    assert (risky.outcome, risky.next_phase) == (routing.ROUTE_OWNER_GATE, "reviewer")
+    assert "Relay ran no tests (no profile), so the owner decides" in risky.reason
+
+
+@pytest.mark.parametrize("sized", [FEATURE_SAFE, FEATURE_RISKY])
+def test_a_repo_with_no_tests_on_purpose_does_not_stop_at_the_build(sized):
+    none = {"outcome": "not_run", "reason": "none", "no_tests_on_purpose": "2026-12-28"}
+    decision = routing.decide_routing({"history": []}, "builder", "ready-for-review", NO_GATES,
+                                      sizing=sized, test_run=none)
+    assert (decision.outcome, decision.next_phase) == (routing.ROUTE_ADVANCE, "reviewer")
 
 
 # ---------------------------------------------------------------------------

@@ -30,6 +30,9 @@ from tests.gate_fixtures import (
 from tests.walk_fixtures import UP_TO_REVIEW, config, finish_step, task_at  # noqa: F401
 from tests.arbiter_fixtures import finish_arbiter, stand_at_the_gate
 
+# What these tests look at is not the stop for a build with no tests run.
+pytestmark = pytest.mark.usefixtures("no_checkout_no_tests")
+
 NOTE = "Fix the parser only."
 # The gates gate_fixtures.py walks to by standing at them, as a `relay next`
 # from before the Arbiter left them, rather than by running `relay next`.

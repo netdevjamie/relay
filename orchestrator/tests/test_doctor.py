@@ -41,7 +41,8 @@ def home(tmp_path, monkeypatch):
 
     repo = tmp_path / "repo"
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
-    (relay_home / "registry.yaml").write_text(f"repos:\n  app: {repo}\n")
+    (relay_home / "registry.yaml").write_text(
+        f"repos:\n  app: {repo}\ntest_setups:\n  app:\n    path: {repo}\n    no_tests_on_purpose: '2026-01-02'\n")
     (relay_home / "config.yaml").write_text("persistence_backend: sqlite\n")
 
     monkeypatch.setattr(settings, "RELAY_HOME", relay_home)
@@ -76,7 +77,7 @@ def test_a_sound_install_passes_every_check_and_nothing_is_written(home, capsys)
     before = hashlib.sha256(ledger.read_bytes()).hexdigest()
     assert doctor.run_doctor() == 0
     printed = capsys.readouterr().out
-    assert [line.split()[0] for line in printed.splitlines()[:6]] == ["OK"] * 6, printed
+    assert [line.split()[0] for line in printed.splitlines()[:7]] == ["OK"] * 7, printed
     assert printed.endswith("0 errors, 0 warnings.\n")
     assert hashlib.sha256(ledger.read_bytes()).hexdigest() == before
 

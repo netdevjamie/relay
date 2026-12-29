@@ -27,6 +27,7 @@ from routing import (
     GATE_APPROVAL, GATE_ARBITER_ESCALATION, GATE_ARBITER_NEEDS_OWNER, GATE_ARBITER_UNREADABLE,
     GATE_BLOCKED, GATE_DEPLOY_APPROVAL, GATE_DEPLOY_FLAG_MISSING,
     GATE_APPROVAL_OUTDATED, GATE_FIX_ROUNDS, GATE_OWNER_DECISION, GATE_RETRY_LIMIT, GATE_RISK_UNANSWERED,
+    could_not_test,
 )
 # The safe report readers live in run_state, below read_api, which reads
 # the same files to route; they are named here as they always were.
@@ -543,6 +544,16 @@ def _relay_warning(gate: dict) -> str | None:
     return RELAY_WARNS.format(because="; ".join(because))
 
 
+def _no_tests_warning(status: dict) -> str | None:
+    """At a gate after a build Relay could run no tests on, that it ran
+    none and why: nothing else on the card says so."""
+    latest = status["latest_step"] or {}
+    runs = [run for run in status["test_runs"] if run["step"] == latest.get("step")]
+    if latest.get("phase") != "builder" or not runs or not could_not_test(runs[-1]):
+        return None
+    return RELAY_WARNS.format(because=f"it ran no tests on this build. {printable(runs[-1].get('reason')).rstrip('.')}")
+
+
 def _arbiter_lines(ruling: dict | None) -> list[str]:
     """The Arbiter's reason, and its question at an escalation, labelled."""
     if not ruling:
@@ -573,7 +584,7 @@ def _view(status: dict, gate_read: dict | None, now: datetime) -> dict:
             "ask": _ask(gate, status["retries"], status.get("arbiter_rulings")),
             "capped": ({"label": CAPPED_LABEL, "sentence": _capped_sentence(findings)}
                        if capped else None),
-            "relay_warning": _relay_warning(gate),
+            "relay_warning": _relay_warning(gate) or _no_tests_warning(status),
             "arbiter_lines": _arbiter_lines(ruling),
             "sizing_lines": _sizing_lines(status),
             "findings": findings}

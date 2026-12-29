@@ -157,6 +157,12 @@ def profile_at(worktree: Path, commit: str) -> tuple[object, str | None]:
         return None, " ".join(problem.why.split())
 
 
+def committed_test_command(worktree: Path) -> str | None:
+    """The test command in the profile committed at HEAD, None when no
+    profile Relay reads is committed there."""
+    return _test_setup_in(profile_at(worktree, "HEAD")[0])[0]
+
+
 def base_rules(worktree: Path, base_commit: str, at_fork) -> tuple[object, str | None]:
     """(the profile `test_harness` and `test_clean_checkout` are read from,
     why the harness could not be checked against it). They come from the
@@ -235,6 +241,9 @@ class TestRun:
     # {"name", "command", "outcome", "exit_code", "duration_seconds", "log"}.
     # A record has this key only when the base names checks.
     checks: list[dict] | None = None
+    # The date the owner recorded that the repo has no tests on purpose,
+    # when that is why nothing was run.
+    no_tests_on_purpose: str | None = None
 
     def to_record(self) -> dict:
         """The record stored in the ledger: every field, in field order."""
@@ -412,7 +421,7 @@ def log_tail(log_path: Path, lines: int = LOG_TAIL_LINES) -> str:
 
 def run_tests(worktree: Path, log_path: Path, *, base_commit: str | None = None,
               timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
-              earlier_runs: list[dict] | tuple = ()) -> TestRun:
+              earlier_runs: list[dict] | tuple = (), no_tests_since: str | None = None) -> TestRun:
     """Run the profile's test command in `worktree` and describe what happened.
 
     The profile is read from the worktree, because a task may rightly change
@@ -433,6 +442,8 @@ def run_tests(worktree: Path, log_path: Path, *, base_commit: str | None = None,
     recorded and shown, and changes nothing else.
 
     `earlier_runs` are this task's recorded runs, oldest first, as stored.
+    `no_tests_since` is the date the owner recorded that this repo has no
+    tests on purpose; it only explains a repo with no profile.
     Returns a TestRun; its to_record() is what is stored.
     `base_profile_unread` is why the base's profile was refused, when it was.
     """
@@ -456,6 +467,9 @@ def run_tests(worktree: Path, log_path: Path, *, base_commit: str | None = None,
             run.command_differs_from_base = True
             run.reason = (f"This branch {problem}, but its base has a test command "
                           f"({base_command}). Restore a valid .relay/profile.yaml.")
+        elif no_tests_since and not report.found:
+            run.no_tests_on_purpose = no_tests_since
+            run.reason = f"no tests, on purpose, {no_tests_since}"
         else:
             run.reason = f"The repo {problem}, so Relay has no test command to run."
         return run
@@ -886,6 +900,8 @@ def summary(run: dict) -> str:
     what they would hold."""
     commit = (run.get("commit") or "no commit")[:12]
     outcome = run.get("outcome")
+    if run.get("no_tests_on_purpose"):
+        return f"No tests, on purpose, {printable(run['no_tests_on_purpose'])} (at {commit})."
     if outcome in (OUTCOME_NOT_RUN, OUTCOME_UNCOMMITTED, OUTCOME_PROFILE_BROKEN):
         label = {OUTCOME_NOT_RUN: "not run", OUTCOME_UNCOMMITTED: "not accepted: uncommitted changes",
                  OUTCOME_PROFILE_BROKEN: "not run: the profile was removed or broken"}[outcome]

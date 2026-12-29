@@ -20,6 +20,9 @@ from tests.walk_fixtures import (  # noqa: F401
     UP_TO_REVIEW, config, events_of_type, finish_step, task_at, the_arbiter_escalates,
 )
 
+# What these tests look at is not the stop for a build with no tests run.
+pytestmark = pytest.mark.usefixtures("no_checkout_no_tests")
+
 HEADER = "The owner's notes on this task, oldest first."
 
 

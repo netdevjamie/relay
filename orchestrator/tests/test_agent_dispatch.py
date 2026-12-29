@@ -23,6 +23,9 @@ from tests.cli_edge import run_relay
 from tests.role_launch_fixtures import agent_name_in, claude_calls, record_commands
 from tests.walk_fixtures import UP_TO_REVIEW, config, finish_step, task_at  # noqa: F401
 
+# What these tests look at is not the stop for a build with no tests run.
+pytestmark = pytest.mark.usefixtures("no_checkout_no_tests")
+
 AGENTS_DIR = Path(__file__).resolve().parents[2] / "agents"
 # The pipeline's roles, and the Arbiter, which Relay calls (settings.ARBITER).
 DISPATCHABLE_PHASES = settings.PIPELINE_ORDER + [settings.ARBITER]

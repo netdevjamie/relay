@@ -22,7 +22,7 @@ import recorded_runs
 import risk_record
 import run_state
 import settings
-from tests.git_fixtures import commit_all, git
+from tests.git_fixtures import commit_all, git, register_with_tests
 from tests.walk_fixtures import config  # noqa: F401  (a fixture)
 
 ORCHESTRATOR = Path(__file__).resolve().parent.parent
@@ -156,7 +156,7 @@ def sentinel_task(tmp_path, monkeypatch, config) -> dict:
     (worktree / "src").mkdir()
     (worktree / "src" / "gatekeeper_rules.py").write_text("x = 1\n")
     commit_all(worktree, "the task's work")
-    settings.REGISTRY_PATH.write_text(f"repos:\n  app: {repo}\n")
+    register_with_tests(repo, "app")
     monkeypatch.setattr(agents, "invoke_agent", lambda *args, **kwargs: 0)
     (settings.TASKS_DIR / "t").mkdir()
     (settings.TASKS_DIR / "t" / "brief.md").write_text("# Brief\n")
@@ -218,7 +218,7 @@ def test_relay_start_hands_the_base_name_to_git_only_through_base_trust(
     it and to hand it to base_trust; a lookup of its own would put the name
     in a git command from commands.py, and fails here."""
     repo, worktree, base = a_sentinel_checkout(tmp_path, kind)
-    settings.REGISTRY_PATH.write_text(f"repos:\n  app: {repo}\n")
+    register_with_tests(repo, "app")
     monkeypatch.setattr(agents, "invoke_agent", lambda *args, **kwargs: 0)
     (settings.TASKS_DIR / "t").mkdir()
     (settings.TASKS_DIR / "t" / "brief.md").write_text("# Brief\n")

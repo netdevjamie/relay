@@ -15,10 +15,13 @@ import read_api
 import run_state
 import settings
 from tests.cli_edge import run_relay
-from tests.git_fixtures import build_in
+from tests.git_fixtures import build_in, register_with_tests
 from tests.hostile_yaml import BAD_VALUE_NAMES, BAD_VALUES, SECURITYS_MERGE_KEYS
 from tests.walk_fixtures import config  # noqa: F401  (a fixture)
 import project_profile
+
+# What these tests look at is not the stop for a build with no tests run.
+pytestmark = pytest.mark.usefixtures("no_checkout_no_tests")
 
 CLI = settings._CLI_CMD
 TO_BUILDER = [("ready-for-architect", "Body.\n"), ("ready-for-builder", "Body.\n")]
@@ -199,9 +202,8 @@ def registered(tmp_path, monkeypatch):
     commit_all(repo, "base")
     worktree = tmp_path / "app-feature"
     git(repo, "worktree", "add", "-q", "-b", "feature", str(worktree))
-    registry = tmp_path / "registry.yaml"
-    registry.write_text(f"repos:\n  app: {repo}\n")
-    monkeypatch.setattr(settings, "REGISTRY_PATH", registry)
+    monkeypatch.setattr(settings, "REGISTRY_PATH", tmp_path / "registry.yaml")
+    register_with_tests(repo, "app")
     return repo, worktree
 
 

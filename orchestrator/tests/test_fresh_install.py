@@ -130,6 +130,7 @@ def test_a_fresh_install_records_events_and_runs_the_tests_on_its_first_task(tmp
 
     run("register", str(repo), "--alias", "sample")
     commit_all(repo, "Register")
+    assert "tests set up: python3 -m unittest -q (1 test passed on" in run("profile", "sample", "--accept").lower()
     git(repo, "switch", "-q", "-c", TASK_ID)
     task_folder = relay_home / "tasks" / TASK_ID
     task_folder.mkdir()

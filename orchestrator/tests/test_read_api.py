@@ -27,6 +27,9 @@ import read_api
 import commands
 from settings import DEFAULT_CONFIG, VALID_PHASES, VALID_STATUSES, VALID_VERDICTS
 
+# What these tests look at is not the stop for a build with no tests run.
+pytestmark = pytest.mark.usefixtures("no_checkout_no_tests")
+
 
 ENVELOPE_KEYS = {"schema", "schema_version", "ok"}
 TASK_SUMMARY_KEYS = {"task_id", "repo", "status", "current_phase", "deploy_intent",
@@ -146,7 +149,7 @@ class TestSchemas:
     def test_list_schema(self, sqlite_config):
         start_task("shape-list", sqlite_config)
         payload = read_api.list_payload(sqlite_config)
-        assert set(payload) == ENVELOPE_KEYS | {"tasks"}
+        assert set(payload) == ENVELOPE_KEYS | {"tasks", "test_setups"}
         assert payload["schema"] == "relay.list"
         assert [set(task) for task in payload["tasks"]] == [LIST_ROW_KEYS]
         assert set(payload["tasks"][0]["latest_step"]) == LIST_LATEST_STEP_KEYS

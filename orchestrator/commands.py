@@ -35,11 +35,13 @@ import practices
 import proto
 import read_only_ledger
 import registry
+import repo_tests
 import risk_hint
 import risk_record
 import running
 import settings
 import sizing
+import test_finder
 import agents
 import gate_card
 import read_api
@@ -65,6 +67,7 @@ from routing import (
 from agents import artifact_name, build_prompt
 import owner_notes
 import parallel_gates
+import project_profile
 import timing
 from owner_notes import owner_notes_prompt, read_owner_notes
 from recorded_runs import (
@@ -250,6 +253,17 @@ def task_checkout(repo_path: Path, worktree: str | None, base: str | None) -> tu
             resolved_base)
 
 
+def _refused_without_tests(alias: str, repo_path: Path, checkout: Path | None) -> bool:
+    """Whether `relay start` stops here because the repo has no test setup
+    the owner accepted. If so, says which repo and the command that fixes it."""
+    setup = repo_tests.setup_of(alias, repo_path, checkout)
+    if setup.ready:
+        return False
+    print(f"Error: {gate_card.printable(alias)} cannot run a task: {setup.words}.")
+    print(f"  Fix: {setup.fix}")
+    return True
+
+
 def cmd_start(task_id: str, auto: bool, config: dict, deploy_intent: bool = False,
               repo: str | None = None, base: str | None = None,
               worktree: str | None = None) -> int:
@@ -289,6 +303,10 @@ def cmd_start(task_id: str, auto: bool, config: dict, deploy_intent: bool = Fals
     # git repo. A task with no such repo runs in place.
     repo_path = _resolve_repo_path(repo) if repo else None
     trusted_base = None
+    if repo and not repo_path:
+        print(f"Error: '{gate_card.printable(repo)}' is not a registered repo.")
+        print(f"  Fix: {repo_tests.register_command(repo, 'PATH')}")
+        return 1
     if repo_path and (repo_path / ".git").exists():
         try:
             checkout, trusted_base = task_checkout(repo_path, worktree, base)
@@ -311,10 +329,14 @@ def cmd_start(task_id: str, auto: bool, config: dict, deploy_intent: bool = Fals
         except base_trust.BaseRefused as refused:
             print(f"Error: {refused}.")
             return 1
+        if _refused_without_tests(repo, repo_path, Path(checkout["worktree_path"])):
+            return 1
         state.update(checkout)
         state["base_ref"], state["base_commit"] = trusted_base.ref, base_commit
     elif worktree:
         print(f"Error: --worktree needs --repo with a registered git repo.")
+        return 1
+    elif repo_path and _refused_without_tests(repo, repo_path, None):
         return 1
     elif base:
         print(f"Warning: --base '{base}' ignored (no checkout recorded for this task).")
@@ -1454,7 +1476,32 @@ def _print_recorded_by_relay(items: list[dict], reroutes: list[dict]) -> None:
 
 
 def cmd_list(config: dict):
-    """List all tasks and their status."""
+    """List all tasks and their status, then the registered repos that
+    cannot run one because they have no test setup."""
+    _print_tasks(config)
+    _print_missing_test_setups()
+
+
+def _print_missing_test_setups() -> None:
+    try:
+        setups = repo_tests.every_setup()
+    except registry.RegistryError as problem:
+        print(f"\nThe registry cannot be read ({problem}), so Relay cannot say which repos have tests set up.")
+        return
+    missing = [setup for setup in setups if not setup.ready]
+    if missing:
+        print(f"\nRepos with no test setup, which cannot run a task ({len(missing)} of {len(setups)}):")
+    for setup in missing:
+        print(f"  {gate_card.printable(setup.alias)}: {setup.words}")
+        print(f"    fix: {setup.fix}")
+    on_purpose = [setup for setup in setups if setup.state == repo_tests.NONE_ON_PURPOSE]
+    if on_purpose:
+        print()
+    for setup in on_purpose:
+        print(f"{gate_card.printable(setup.alias)}: {setup.words}")
+
+
+def _print_tasks(config: dict) -> None:
     if _sqlite_enabled(config):
         states = db.list_tasks(get_db_connection())
         if not states:
@@ -2346,7 +2393,9 @@ def _recover_with_decisions(db_path: Path, decisions_path: Path, apply: bool) ->
 
 
 def cmd_register(repo_path: str, alias: str | None = None) -> int:
-    """Register a repository with relay. Returns the exit code."""
+    """Register a repository with relay, propose its test command when it
+    has no profile, and end by saying whether it can run a task. Returns
+    the exit code."""
     path = Path(repo_path).expanduser().resolve()
     if not path.exists():
         print(f"Error: Path does not exist: {path}")
@@ -2363,7 +2412,47 @@ def cmd_register(repo_path: str, alias: str | None = None) -> int:
     if created:
         print(f"  Created {path / registry.REPO_MARKER}")
     print(f"Registered: {alias} -> {path}")
+    _propose_and_print_tests(alias, path)
     return 0
+
+
+def _propose_and_print_tests(alias: str, path: Path) -> None:
+    """The end of `relay register`: with no profile, find the likely test
+    command and write it into a draft (nothing is run); then say in plain
+    words whether the repo is set up, and what is left to do if not."""
+    setup = repo_tests.setup_of(alias, path)
+    if not setup.ready and not project_profile.load_profile(path).found:
+        found = test_finder.find(path)
+        if not found:
+            print(f"\nNo tests found, this repo cannot run a task until you put its test command in "
+                  f"{project_profile.PROFILE_RELATIVE_PATH} (start from "
+                  f"{settings.VERSION_DIR / 'templates' / 'profile.yaml'}), commit it and run:")
+            print(f"  {repo_tests.accept_command(alias)}")
+            print("If it has no tests on purpose, run this instead:")
+            print(f"  {repo_tests.no_tests_command(alias)}")
+            return
+        try:
+            repo_tests.write_profile(alias, path, found[0].command, found[0].source)
+        except (repo_tests.CannotWrite, OSError) as problem:
+            print(f"\nTests found ({_whole(found[0].command)}), but the draft profile could not be written: "
+                  f"{problem}. This repo cannot run a task until it has one.")
+            return
+        print(f"  Wrote a draft {project_profile.PROFILE_RELATIVE_PATH}, from {gate_card.printable(found[0].source)}")
+        for other in found[1:]:
+            print(f"  Also found, not in the draft: {_whole(other.command)} (from "
+                  f"{gate_card.printable(other.source)})")
+        setup = repo_tests.setup_of(alias, path)
+    if setup.ready:
+        print(f"\n{setup.words[:1].upper()}{setup.words[1:]}")
+        return
+    print(f"\nThis repo cannot run a task yet: {setup.words}.")
+    print(f"Nothing was run. Check the command, commit .relay/ and {registry.REPO_MARKER}, then run:")
+    print(f"  {setup.fix}")
+
+
+def _whole(command: str) -> str:
+    """A command on one line, never cut: the owner is about to accept it."""
+    return gate_card.printable(command, len(command))
 
 
 def cmd_gate_check(task_id: str, config: dict):
@@ -2438,7 +2527,99 @@ def cmd_profile(alias_or_path: str, as_json: bool) -> int:
         print(f"  Deploy targets: {', '.join(targets) if targets else 'none'}")
     elif not payload["found"]:
         print(f"  Start from: {settings.VERSION_DIR / 'templates' / 'profile.yaml'}")
+    repo_path = _resolve_repo_path(alias_or_path)
+    if repo_path:
+        setup = repo_tests.setup_of(alias_or_path, repo_path)
+        print(f"  {setup.words[:1].upper()}{setup.words[1:]}")
+        if setup.fix and payload["valid"]:
+            print(f"  Next: {setup.fix}")
     return 0 if payload["valid"] else 1
+
+
+def _refused_in_an_agents_session(what: str) -> bool:
+    """Only the owner accepts a command or says a repo has no tests, so
+    neither is taken from a shell an agent tool opened."""
+    session = audit_ledger.agent_session()
+    if session:
+        print(f"Error: only the owner can {what}, and this is a {gate_card.printable(session)} session. "
+              "Run it in a plain terminal.")
+    return bool(session)
+
+
+def _registered_checkout(alias_or_path: str) -> tuple[str, Path, Path]:
+    """(alias, the registered folder, the checkout meant): a registered
+    alias, or the path of a registered repo or of a worktree of one.
+    Raises RepoNotFound for anything else."""
+    folder = _resolve_repo_path(alias_or_path)
+    if folder:
+        return alias_or_path, folder, folder
+    given = Path(alias_or_path).expanduser().resolve()
+    top = _git(given, "rev-parse", "--show-toplevel") if given.is_dir() else None
+    checkout = Path(top) if top else given
+    repos = registry.projects()
+    matching = ([alias for alias, path in repos.items() if path == checkout]
+                or [alias for alias, path in repos.items() if top and _common_dir(path) == _common_dir(top)])
+    if len(matching) != 1:
+        raise RepoNotFound(f"'{gate_card.printable(alias_or_path)}' is not one registered repo or a checkout of it.")
+    return matching[0], repos[matching[0]], checkout
+
+
+def cmd_profile_accept(alias_or_path: str, config: dict) -> int:
+    """The owner accepts the repo's test command: show it, run it once and
+    record how it came out. Exit code 0 only when the repo is now set up."""
+    if _refused_in_an_agents_session("accept a test command"):
+        return 1
+    try:
+        alias, folder, checkout = _registered_checkout(alias_or_path)
+    except (RepoNotFound, registry.RegistryError) as problem:
+        print(f"Error: {problem}")
+        return 1
+    profile = project_profile.load_profile(checkout)
+    if not profile.valid:
+        setup = repo_tests.setup_of(alias, folder, checkout)
+        print(f"Error: nothing to accept for {gate_card.printable(alias)}: {setup.words}.")
+        print(f"  Fix: {setup.fix or 'add ' + str(project_profile.PROFILE_RELATIVE_PATH)}")
+        return 1
+    command = profile.profile["commands"]["test"]
+    if any(not character.isprintable() and character not in "\n\t" for character in command):
+        print("Error: the test command holds characters that cannot be shown, so it cannot be accepted.")
+        return 1
+    print(f"Running once in {checkout}: {_whole(command)}")
+    if evidence.committed_test_command(checkout) != command:
+        print(f"Not run: {project_profile.PROFILE_RELATIVE_PATH} is not committed as it is. Commit it, "
+              "then run this again.")
+        return 1
+    proof = repo_tests.prove(alias, folder, checkout,
+                             config.get("test_timeout_seconds", evidence.DEFAULT_TIMEOUT_SECONDS))
+    if not proof.recorded:
+        print(f"Not run: {gate_card.printable(proof.reason, REASON_PRINT_LIMIT)}")
+        return 1
+    setup = repo_tests.setup_of(alias, folder, checkout)
+    if setup.ready:
+        print(f"{setup.words[:1].upper()}{setup.words[1:]}")
+        return 0
+    for line in proof.output_end.splitlines():
+        print(f"  | {gate_card.printable(line)}")
+    print(f"Not set up: {gate_card.printable(proof.reason, REASON_PRINT_LIMIT)}")
+    print(f"  {gate_card.printable(alias)} cannot run a task until this passes: {setup.fix}")
+    return 1
+
+
+def cmd_no_tests(alias: str) -> int:
+    """The owner records that a registered repo has no tests on purpose."""
+    if _refused_in_an_agents_session("record that a repo has no tests"):
+        return 1
+    folder = _resolve_repo_path(alias)
+    if not folder:
+        print(f"Error: '{gate_card.printable(alias)}' is not a registered repo alias.")
+        return 1
+    if project_profile.load_profile(folder).found:
+        print(f"Error: {gate_card.printable(alias)} has a {project_profile.PROFILE_RELATIVE_PATH}, which names "
+              "a test command. Take the file out first if the repo has no tests.")
+        return 1
+    repo_tests.record_no_tests(alias, folder)
+    print(f"{gate_card.printable(alias)}: {repo_tests.setup_of(alias, folder).words}")
+    return 0
 
 
 JSON_COMMANDS = ("status", "list", "gate-check")

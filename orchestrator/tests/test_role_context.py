@@ -21,6 +21,9 @@ from role_context import ANSWERS_LINE, FULL_HEADING, OPTIONAL_HEADING, REQUIRED_
 from tests.arbiter_fixtures import stand_at_the_gate
 from tests.walk_fixtures import UP_TO_REVIEW, config, finish_step, task_at  # noqa: F401
 
+# What these tests look at is not the stop for a build with no tests run.
+pytestmark = pytest.mark.usefixtures("no_checkout_no_tests")
+
 # A task folder shaped like a recorded run, up to a Tester's report.
 RECORDED = ["01-designer.md", "02-architect.md", "03-builder.md", "03-test-run.log",
             "04-reviewer.md", "05-builder-fix-1.md", "05-test-run.log", "06-reviewer.md",

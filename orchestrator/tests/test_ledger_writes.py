@@ -30,6 +30,9 @@ from tests.walk_fixtures import (  # noqa: F401  (config and files_config are fi
     the_arbiter_escalates,
 )
 
+# What these tests look at is not the stop for a build with no tests run.
+pytestmark = pytest.mark.usefixtures("no_checkout_no_tests")
+
 
 @pytest.fixture
 def conn(tmp_path):

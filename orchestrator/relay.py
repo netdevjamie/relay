@@ -36,9 +36,9 @@ from printable import printable
 from read_api import TaskNotFound
 from commands import (
     JSON_COMMANDS, cmd_abort, cmd_card, cmd_decide, cmd_gate_check, cmd_list,
-    cmd_next, cmd_note, cmd_override, cmd_profile, cmd_recover, cmd_register, cmd_resize,
-    cmd_rollback, cmd_send_back, cmd_show, cmd_start, cmd_status, cmd_validate, cmd_versions,
-    cmd_waiting, run_json_command, sanitize_task_id,
+    cmd_next, cmd_no_tests, cmd_note, cmd_override, cmd_profile, cmd_profile_accept, cmd_recover,
+    cmd_register, cmd_resize, cmd_rollback, cmd_send_back, cmd_show, cmd_start, cmd_status,
+    cmd_validate, cmd_versions, cmd_waiting, run_json_command, sanitize_task_id,
 )
 from settings import PIPELINE_ORDER
 from version import VERSION
@@ -128,6 +128,8 @@ Commands:
   list     [--json]                  List all tasks across all repos
   gate-check <task-id> [--json]      Say whether a task is waiting, and on whom
   profile  <repo> [--json]           Check a repo's project profile (.relay/profile.yaml)
+  profile  <repo> --accept           Accept its test command: Relay runs it once and records the result
+  profile  <repo> --no-tests         Record that the repo has no tests, on purpose
   validate <task-id>                 Check brief, run state, and artifacts for errors
   send-back <task-id> [--note TEXT]  Return the latest step for fixes (not an approval)
   note     <task-id> --note TEXT     Record a decision or a fact for later agents; moves nothing
@@ -140,7 +142,7 @@ Commands:
                                       Make a choice from the card, for that step only
   resize   <task-id> [--size S] [--risky yes|no] --reason TEXT
                                       Change a task's sizing, either way (only the owner lowers one)
-  register <path> [--alias <name>]   Register a repo with relay
+  register <path> [--alias <name>]   Register a repo with relay, and propose its test command
   proto start <name> --repo <alias> --idea TEXT [--hours N]
                                       Prototype: build a sketch fast on proto/<name>, no chain
   proto done <name>                  The prototype is ready to show (needs a screenshot)
@@ -179,6 +181,10 @@ Commands:
     parser.add_argument("--worktree", metavar="PATH",
                         help="start: the checkout the task builds in (default: the current folder)")
     parser.add_argument("--alias", help="Alias for register command")
+    parser.add_argument("--accept", action="store_true",
+                        help="profile: accept the repo's test command, run it once and record the result")
+    parser.add_argument("--no-tests", action="store_true", dest="no_tests",
+                        help="profile: record that the repo has no tests on purpose")
     parser.add_argument("--idea", help="proto start: one paragraph: what it is, who it is for, what 'wow' looks like")
     parser.add_argument("--hours", type=float, help="proto start: the timebox in hours (default 4, at most 8)")
     parser.add_argument("--size", help="promote: how big the real build is: feature or project; "
@@ -222,6 +228,10 @@ Commands:
         parser.error("'show' requires a task id and a report name, such as brief or 03-builder")
     if args.as_json and args.command not in JSON_COMMANDS + ("profile",):
         parser.error(f"--json is only available for: {', '.join(JSON_COMMANDS)}, profile")
+    if (args.accept or args.no_tests) and args.command != "profile":
+        parser.error("--accept and --no-tests are for profile")
+    if args.accept + args.no_tests + args.as_json > 1 and args.command == "profile":
+        parser.error("give one of --accept, --no-tests and --json")
     # Before the config is read, so a config that no longer loads cannot
     # stop a rollback.
     if args.command == "versions":
@@ -236,9 +246,13 @@ Commands:
         args.auto = True
 
     if args.command == "profile":
-        # Reads one file in the repo; needs neither the ledger nor a task.
+        # Needs neither the ledger nor a task.
         if not args.task_id:
             parser.error("'profile' requires a repo alias or path")
+        if args.accept:
+            sys.exit(cmd_profile_accept(args.task_id, config))
+        if args.no_tests:
+            sys.exit(cmd_no_tests(args.task_id))
         sys.exit(cmd_profile(args.task_id, args.as_json))
 
     proto_only = {"--idea": args.idea, "--hours": args.hours}

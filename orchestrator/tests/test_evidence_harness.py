@@ -22,7 +22,7 @@ import evidence
 import read_api
 import settings
 import test_harness
-from tests.git_fixtures import commit_all, commit_of, git, write_profile
+from tests.git_fixtures import commit_all, commit_of, git, register_with_tests, write_profile
 from tests.walk_fixtures import (  # noqa: F401  (config is a fixture)
     UP_TO_BUILD, config, current, events_of_type, finish_step, task_in_repo,
 )
@@ -356,7 +356,7 @@ class TestTheRulesComeFromTheBasesTip:
         git(tmp_path, "clone", "-q", str(script_repo), str(clone))
         worktree = tmp_path / "feature"
         git(clone, "worktree", "add", "-q", "-b", "feature", str(worktree), "origin/main")
-        settings.REGISTRY_PATH.write_text(f"repos:\n  app: {clone}\n")
+        register_with_tests(clone, "app")
         monkeypatch.setattr(agents, "invoke_agent", lambda *args, **kwargs: 0)
         (settings.TASKS_DIR / "rules").mkdir()
         (settings.TASKS_DIR / "rules" / "brief.md").write_text("# Brief\n")

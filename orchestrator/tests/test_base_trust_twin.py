@@ -28,7 +28,7 @@ import recorded_runs
 import risk_record
 import run_state
 import settings
-from tests.git_fixtures import add_packed_ref, commit_all, disk_ignores_case, git
+from tests.git_fixtures import add_packed_ref, commit_all, disk_ignores_case, git, register_with_tests
 from tests.walk_fixtures import config  # noqa: F401  (a fixture)
 
 KINDS = ["loose", "packed", "tag"]
@@ -114,9 +114,8 @@ def world(tmp_path, monkeypatch, config) -> World:
     git(clone, "worktree", "add", "-q", "-b", "feature", str(worktree), "origin/main")
     write(worktree, {"helpers/env.sh": "FAILURES=0\nCODE=0\n", "src/gatekeeper_rules.py": "x = 1\n"})
     commit_all(worktree, "the task's work")
-    registry = tmp_path / "registry.yaml"
-    registry.write_text(f"repos:\n  app: {clone}\n")
-    monkeypatch.setattr(settings, "REGISTRY_PATH", registry)
+    monkeypatch.setattr(settings, "REGISTRY_PATH", tmp_path / "registry.yaml")
+    register_with_tests(clone, "app")
     return World(upstream, clone, worktree, first, real)
 
 

@@ -41,7 +41,7 @@ FIRST_RUN_KEYS = ["outcome", "reason", "commit", "command", "test_report", "comm
 LATER_RUN_KEYS = ["tests_run", "counts_unchecked", "harness_changed", "harness_digest",
                   "previous_tests_run", "base_commit", "base_tests_run", "base_count_unknown",
                   "tests_drop", "clean_checkout", "ignored_present", "seen_to_fail", "base_log",
-                  "seen_to_fail_log", "harness_unchecked"]
+                  "seen_to_fail_log", "harness_unchecked", "no_tests_on_purpose"]
 RUN_KEYS = set(FIRST_RUN_KEYS) | set(LATER_RUN_KEYS)
 
 JUNIT = ('<testsuites><testsuite tests="5" failures="1" errors="0" skipped="2"/>'
@@ -365,18 +365,19 @@ class TestRelayNextRunsTheTests:
         assert status["retries"]["builder"] == 3
         assert len(status["test_runs"]) == 4
 
-    def test_a_repo_without_a_profile_carries_on_and_says_so(self, config, repo, capsys):
+    def test_a_repo_without_a_profile_stops_and_says_so(self, config, repo, capsys):
         git(repo, "rm", "-q", ".relay/profile.yaml")
         commit_all(repo)
         task_in_repo("bare", config, repo, UP_TO_REVIEW)
-        out = capsys.readouterr().out
-        assert current("bare", config) == ("in_progress", "reviewer")
+        assert current("bare", config) == ("in_progress", "builder")
         assert read_api.status_payload("bare", config)["test_runs"][0]["outcome"] == "not_run"
+        assert commands.cmd_override("bare", "reviewer", config) == 0
+        out = capsys.readouterr().out
         assert "run the tests yourself and say so" in out
 
-    def test_a_task_with_no_working_directory_carries_on_and_says_so(self, config):
+    def test_a_task_with_no_working_directory_stops_and_says_so(self, config):
         task_at("nowhere", config, UP_TO_REVIEW)
-        assert current("nowhere", config) == ("in_progress", "reviewer")
+        assert current("nowhere", config) == ("in_progress", "builder")
         runs = read_api.status_payload("nowhere", config)["test_runs"]
         assert [(run["outcome"], run["step"]) for run in runs] == [("not_run", 3)]
         assert "no working directory" in runs[0]["reason"]
@@ -575,11 +576,15 @@ class TestDecideRoutingWithATestRun:
         assert (decision.outcome, decision.next_phase, decision.counts_as_retry) == (
             "advance", "builder", True)
 
-    @pytest.mark.parametrize("outcome", ["passed", "not_run"])
-    def test_a_passing_or_absent_run_changes_nothing(self, outcome):
-        decision = self.decide("builder", "ready-for-review", outcome)
+    def test_a_passing_run_changes_nothing(self):
+        decision = self.decide("builder", "ready-for-review", "passed")
         assert (decision.outcome, decision.next_phase, decision.counts_as_retry) == (
             "advance", "reviewer", False)
+
+    def test_a_build_with_no_run_stops_for_the_owner(self):
+        decision = self.decide("builder", "ready-for-review", "not_run")
+        assert (decision.outcome, decision.gate_kind, decision.next_phase, decision.counts_as_retry) == (
+            "owner_gate", "approval", "reviewer", False)
 
     def test_concerns_plus_a_failing_run_do_not_wait_for_the_owner(self):
         decision = self.decide("tester", "pass_with_concerns", "failed")

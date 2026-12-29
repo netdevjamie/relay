@@ -26,6 +26,7 @@ import db
 import install_layout
 import providers
 import registry
+import repo_tests
 import settings
 from printable import printable
 
@@ -202,6 +203,19 @@ def _lost_checkouts(lost: list) -> list[Finding]:
     return findings
 
 
+def check_tests() -> list[Finding]:
+    """Every registered repo has a test setup its owner accepted, or is
+    recorded as having no tests on purpose. No other repo can start a task."""
+    setups = repo_tests.every_setup()
+    missing = [Finding(Severity.WARN, f"{printable(setup.alias)} cannot run a task: {setup.words}", setup.fix)
+               for setup in setups if not setup.ready]
+    on_purpose = [f"{printable(setup.alias)} ({setup.words})" for setup in setups
+                  if setup.state == repo_tests.NONE_ON_PURPOSE]
+    ready = ok(f"{sum(setup.ready for setup in setups)} of {len(setups)} registered repositories can run a task"
+               + (f"; {', '.join(on_purpose)}" if on_purpose else ""))
+    return missing + ready if len(missing) < len(setups) or not setups else missing
+
+
 def check_ledger() -> list[Finding]:
     """The ledger opens, its event chain is unbroken, and each open task
     still has the checkout it builds in."""
@@ -239,6 +253,7 @@ CHECKS: tuple[tuple[str, Check], ...] = (
     ("config", check_config),
     ("install", check_install),
     ("registry", check_registry),
+    ("tests", check_tests),
     ("ledger", check_ledger),
 )
 

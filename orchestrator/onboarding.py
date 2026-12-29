@@ -9,23 +9,24 @@ commit, push or start a role that was not asked for.
 """
 
 import argparse
-import json
 import os
 import re
 import shlex
 import subprocess
 import sys
-from dataclasses import dataclass
 from pathlib import Path
 
 import commands
 import db
 import project_profile
 import registry
+import repo_tests
 import run_state
 import settings
 import sizing
 import task_lock
+import test_finder
+from printable import printable
 from settings import _CLI_CMD
 
 PROFILE = Path(".relay") / "profile.yaml"
@@ -34,14 +35,13 @@ READ_LIMIT = 256 * 1024
 
 
 # ---------------------------------------------------------------------------
-# How a project runs its tests
+# relay init
 # ---------------------------------------------------------------------------
 
-@dataclass(frozen=True)
-class Guess:
-    """A test command, and the file that suggested it."""
-    command: str
-    because: str
+def guess_test_command(repo: Path) -> test_finder.Found | None:
+    """The project's test command, from its files. A guess the owner is
+    shown and can replace. Nothing is run to find it."""
+    return next(iter(test_finder.find(repo)), None)
 
 
 def _text(path: Path) -> str:
@@ -51,70 +51,6 @@ def _text(path: Path) -> str:
             return file.read(READ_LIMIT)
     except (OSError, UnicodeDecodeError):
         return ""
-
-
-def _npm_test(repo: Path) -> Guess | None:
-    try:
-        script = json.loads(_text(repo / "package.json"))["scripts"]["test"]
-    except (ValueError, KeyError, TypeError, RecursionError):
-        return None
-    if not isinstance(script, str) or "no test specified" in script:
-        return None  # what `npm init` writes when a project has no tests
-    for lock, command in (("pnpm-lock.yaml", "pnpm test"), ("yarn.lock", "yarn test"), ("bun.lock", "bun run test")):
-        if (repo / lock).exists():
-            return Guess(command, f"package.json has a test script and there is a {lock}")
-    return Guess("npm test", "package.json has a test script")
-
-
-def _python_tests(repo: Path) -> Guess | None:
-    for name in ("pytest.ini", "conftest.py"):
-        if (repo / name).exists():
-            return Guess("python3 -m pytest -q", f"there is a {name}")
-    for name in ("pyproject.toml", "setup.cfg", "tox.ini", "requirements-dev.txt", "requirements.txt"):
-        if "pytest" in _text(repo / name):
-            return Guess("python3 -m pytest -q", f"{name} mentions pytest")
-    beside = sorted(repo.glob("test_*.py"))
-    if beside:
-        return Guess("python3 -m unittest -q", f"{beside[0].name} is a Python test file")
-    if not any(repo.glob("tests/test_*.py")):
-        return None
-    if (repo / "tests" / "__init__.py").exists():
-        return Guess("python3 -m unittest discover -q", "tests/ is a Python test package")
-    return Guess("python3 -m unittest discover -q -s tests", "tests/ holds Python test files")
-
-
-def guess_test_command(repo: Path) -> Guess | None:
-    """The project's test command, from the files at its top. A guess the
-    owner is shown and can replace. Nothing is run to find it."""
-    for name, command in (("Cargo.toml", "cargo test"), ("go.mod", "go test ./..."),
-                          ("Package.swift", "swift test"), ("mix.exs", "mix test"),
-                          ("deno.json", "deno test")):
-        if (repo / name).exists():
-            return Guess(command, f"there is a {name}")
-    found = _npm_test(repo) or _python_tests(repo)
-    if found:
-        return found
-    if any(repo.glob("*.sln")) or any(repo.glob("*.slnx")):
-        return Guess("dotnet test", "there is a .NET solution")
-    if re.search(r"^test\s*:", _text(repo / "Makefile"), re.MULTILINE):
-        return Guess("make test", "the Makefile has a test target")
-    return None
-
-
-# ---------------------------------------------------------------------------
-# relay init
-# ---------------------------------------------------------------------------
-
-def profile_text(test_command: str, test_report: str | None = None) -> str:
-    fields = {"schema_version": 1, "commands": {"test": test_command}}
-    if test_report:
-        fields["test_report"] = test_report
-    return ("# What Relay needs to know about this project. Every field: docs/profile.md in Relay.\n"
-            + settings.dump_yaml(fields))
-
-
-PYTEST = "python3 -m pytest -q"
-TEST_REPORT = ".relay/test-report.xml"
 
 
 def _git_says(folder: Path, *arguments: str) -> bool:
@@ -176,7 +112,7 @@ def _new_file(path: Path, text: str) -> None:
         file.write(text)
 
 
-def _write_profile(repo: Path, given: str | None, interactive: bool) -> str | None:
+def _write_profile(repo: Path, alias: str, given: str | None, interactive: bool) -> str | None:
     """Write the profile when the repo has none. Returns what stops Relay
     from testing this project, or None."""
     path = repo / PROFILE
@@ -191,22 +127,20 @@ def _write_profile(repo: Path, given: str | None, interactive: bool) -> str | No
     guess = None if given else guess_test_command(repo)
     command = given or (guess.command if guess else None)
     if guess:
-        print(f"  Tests:    `{guess.command}` ({guess.because})")
+        print(f"  Tests:    `{guess.command}` (from {printable(guess.source)})")
     if interactive and not given:
         command = _ask_for_the_test_command(command)
     if not command:
         return ("no test command was found. Relay runs your tests itself, so it needs one: "
-                f"run '{_CLI_CMD} init --test-command \"...\"'")
-    path.parent.mkdir(exist_ok=True)
-    counted = command == PYTEST
-    if counted:
-        # A report lets Relay notice when no test ran, or fewer than before.
-        command = f"{PYTEST} --junitxml={TEST_REPORT}"
-        ignored = path.parent / ".gitignore"
-        if not ignored.exists():
-            _new_file(ignored, f"{Path(TEST_REPORT).name}\n")
-    _new_file(path, profile_text(command, TEST_REPORT if counted else None))
-    print(f"  Profile:  wrote {PROFILE} with the test command `{command}`")
+                f"run '{_CLI_CMD} init --test-command \"...\"'. If the project has no tests on purpose, run "
+                f"`{repo_tests.register_command(alias, repo)}` and then `{repo_tests.no_tests_command(alias)}`")
+    try:
+        written = repo_tests.write_profile(alias, repo, command,
+                                           guess.source if guess and command == guess.command else None)
+    except repo_tests.CannotWrite as problem:
+        return str(problem)
+    counted = repo_tests.TEST_REPORT in written
+    print(f"  Profile:  wrote {PROFILE} with the test command `{written}`")
     if not counted:
         print("            Name a test_report in it as well and Relay notices when fewer tests run than before "
               "(docs/profile.md).")
@@ -227,12 +161,20 @@ def cmd_init(folder: Path, alias: str | None, test_command: str | None, interact
         return 1
     print(f"Setting up {repo.name} as '{alias}'")
     print(f"  Ledger:   {prepare_ledger()}")
-    problem = _write_profile(repo, test_command, interactive)
+    problem = _write_profile(repo, alias, test_command, interactive)
     if problem:
         print(f"\nNot finished: {problem}.")
         return 1
     registry.register(repo, alias, may_move=False)
     print(f"  Project:  {alias} -> {repo}")
+    setup = repo_tests.setup_of(alias, repo)
+    print(f"  Status:   {setup.words}")
+    steps = [f"Commit what is new:       .relay/ and {registry.REPO_MARKER}",
+             f'Describe some work:       {_CLI_CMD} new my-first-task --repo {alias} --goal "What should change"',
+             f"Watch it:                 {_CLI_CMD} dashboard"]
+    if not setup.ready:
+        steps.insert(1, f"Accept the test command:  {setup.fix}\n"
+                        "     Relay runs it once and records the result. No task can start before that.")
     print(f"""
 What Relay will do here
   - Run the test command above on this machine, in each task's own checkout.
@@ -241,9 +183,9 @@ What Relay will do here
   - Never push, merge or deploy by itself.
 
 Next
-  1. Commit what is new:       .relay/ and {registry.REPO_MARKER}
-  2. Describe some work:       {_CLI_CMD} new my-first-task --repo {alias} --goal "What should change"
-  3. Watch it:                 {_CLI_CMD} dashboard""")
+""", end="")
+    for number, step in enumerate(steps, start=1):
+        print(f"  {number}. {step}")
     if not _has_commits(repo):
         print("\nThis repository has no commits yet. A task's branch starts from one, so make the first before step 2.")
     return 0
@@ -316,6 +258,9 @@ def _start_from(task_id: str, repo: str) -> tuple[Path, str, Path]:
         pushed = " and push it" if base.name.startswith("origin/") else ""
         raise NotCreated(f"{PROFILE} is in {repo} but not on {base.name}, so the task's branch would not have it "
                          f"and Relay could not run the tests. Commit it{pushed}, then try again")
+    setup = repo_tests.setup_of(repo, folder)
+    if not setup.ready and not repo_tests.ready_at(repo, folder, base.ref or base.name):
+        raise NotCreated(f"{repo} cannot run a task: {setup.words}. Fix it with `{setup.fix}`")
     path = settings.RELAY_HOME / WORKTREES / repo / task_id
     if not _is_its_worktree(path, task_id, folder):
         if path.exists():

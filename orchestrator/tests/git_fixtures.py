@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 import base_trust
+import project_profile
 import run_state
 import scratch_checkout
 import settings
@@ -26,6 +27,18 @@ def write_profile(repo: Path, test_command: str, extra: str = "") -> None:
     (repo / ".relay").mkdir(exist_ok=True)
     (repo / ".relay" / "profile.yaml").write_text(
         f"schema_version: 1\ncommands:\n  test: {json.dumps(test_command)}\n{extra}")
+
+
+def register_with_tests(repo: Path, alias: str) -> None:
+    """The test's own registry, holding `repo` as `alias` with its test
+    setup already recorded: the command in its profile accepted, or, with
+    no profile, no tests on purpose. `relay start` takes it as it is."""
+    profile = project_profile.load_profile(repo)
+    record = ({"command": profile.profile["commands"]["test"], "test_report": profile.profile.get("test_report"),
+               "outcome": "passed", "tests_run": 3, "date": "2026-01-02"} if profile.valid
+              else {"no_tests_on_purpose": "2026-01-02"})
+    settings.REGISTRY_PATH.write_text(settings.dump_yaml(
+        {"repos": {alias: str(repo)}, "test_setups": {alias: {"path": str(repo), **record}}}))
 
 
 def commit_of(repo: Path, ref: str = "refs/heads/main") -> str:

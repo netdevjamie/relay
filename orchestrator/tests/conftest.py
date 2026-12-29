@@ -36,6 +36,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import awake
 import db
+import evidence
 
 
 @pytest.fixture(autouse=True)
@@ -50,3 +51,19 @@ def no_real_keep_awake(monkeypatch):
 def no_upgrade_policy_left_behind():
     yield
     db.set_upgrade_policy()
+
+
+@pytest.fixture
+def no_checkout_no_tests(monkeypatch):
+    """For tests that walk a task with no checkout to look at something
+    else. Relay can run no tests on such a build, so it would stop for the
+    owner; here it is as if the owner had recorded that there are none on
+    purpose, and the run is recorded as `not_run` all the same."""
+    not_run = evidence.not_run
+
+    def none_on_purpose(reason, commit=None):
+        run = not_run(reason, commit)
+        if reason.startswith("The task has no working directory"):
+            run.no_tests_on_purpose = "2026-01-02"
+        return run
+    monkeypatch.setattr(evidence, "not_run", none_on_purpose)

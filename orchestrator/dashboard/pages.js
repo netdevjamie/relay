@@ -627,7 +627,7 @@ export function projects(overview) {
   const number = (alias, states) => overview.tasks.filter((task) => task.project === alias && states.includes(task.state)).length;
   const add = () => form([field("path", "Folder", h("input", { required: true, placeholder: "/path/to/repository", autocomplete: "off", spellcheck: "false" }), "A git repository on this computer."),
     field("alias", "Name", h("input", { autocomplete: "off", pattern: "[A-Za-z0-9][A-Za-z0-9._\\-]*" }), "Leave empty to use the folder's name."),
-    field("test_command", "Command that runs its tests", h("input", { autocomplete: "off", spellcheck: "false" }), "Leave empty and Relay looks for one. It is written to .relay/profile.yaml in the repository, for you to commit.")],
+    field("test_command", "Command that runs its tests", h("input", { autocomplete: "off", spellcheck: "false" }), "Leave empty and Relay looks for one. It is written to .relay/profile.yaml in the repository, for you to commit. No task starts there until you have accepted the command in a terminal: relay profile <name> --accept.")],
   "Add the project", async (values) => { const answer = await send("/api/projects", values); if (answer.ok) look(); return answer; });
   return h("div", { class: "page" }, h("h1", null, "Projects"),
     overview.projects.length > 0 && h("div", { class: "scroll", tabindex: 0 }, h("table", { class: "wide projects" }, h("thead", null, h("tr", null, ["Project", "Needs you", "Open", "Closed", ""].map((name) => h("th", { scope: "col" }, name)))),

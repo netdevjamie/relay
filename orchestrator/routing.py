@@ -384,16 +384,21 @@ def _new_test_command(draft: _Draft) -> None:
 
 
 def _no_tests(draft: _Draft) -> None:
-    """Work that is not risky gets no Tester: Relay's own run at the
-    Builder's step is its only test evidence. When Relay could run nothing
-    (no test command in the repo's profile), the owner decides before it
-    goes on."""
-    test_run = draft.test_run
-    if (not draft.sizing.risky and draft.phase == "builder" and draft.verdict == "ready-for-review"
-            and test_run and test_run.get("outcome") == evidence.OUTCOME_NOT_RUN):
+    """A build Relay could run no tests on never moves on by itself: the
+    owner decides, whatever the sizing. A repo the owner recorded as having
+    no tests on purpose has nothing to run, so it does not stop here."""
+    if (draft.phase, draft.verdict) == ("builder", "ready-for-review") and could_not_test(draft.test_run):
+        no_tester = "" if draft.sizing.risky else " and no Tester will"
         draft.needs_human = True
-        draft.reason_parts.append(f"Relay ran no tests ({test_run.get('reason') or 'no test command'})"
-                                  " and no Tester will, so the owner decides")
+        draft.reason_parts.append(f"Relay ran no tests ({draft.test_run.get('reason') or 'no test command'})"
+                                  f"{no_tester}, so the owner decides")
+
+
+def could_not_test(test_run: dict | None) -> bool:
+    """True when Relay's recorded run says it could run no tests, and not
+    because the owner recorded that the repo has none."""
+    return bool(test_run and test_run.get("outcome") == evidence.OUTCOME_NOT_RUN
+                and not test_run.get("no_tests_on_purpose"))
 
 
 REROUTE_WOULD_CLOSE = ("the report was routed on findings already on the base, and moving on "

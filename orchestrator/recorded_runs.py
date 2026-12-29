@@ -8,6 +8,7 @@ from pathlib import Path
 import base_trust
 import db
 import evidence
+import repo_tests
 import settings
 from settings import _sqlite_enabled, _task_cwd, get_db_connection
 from routing import VERDICTS_RELAY_TESTS
@@ -116,7 +117,8 @@ def ensure_test_run(task_id: str, state: dict, phase: str, verdict: str, step,
         run = evidence.run_tests(worktree, settings.TASKS_DIR / task_id / log_name, base_commit=base_commit,
                                  timeout_seconds=config.get("test_timeout_seconds",
                                                             evidence.DEFAULT_TIMEOUT_SECONDS),
-                                 earlier_runs=read_test_runs(task_id, config))
+                                 earlier_runs=read_test_runs(task_id, config),
+                                 no_tests_since=repo_tests.no_tests_since(state.get("repo")))
     db.record_test_run(get_db_connection(), task_id, phase=phase, step=step, run=run.to_record())
     return latest_test_run(task_id, config, step)
 
@@ -137,6 +139,6 @@ def _test_run_prompt(task_id: str, test_run: dict | None, next_phase: str) -> st
             text += f"\n{test_run['reason']}"
         if log:
             text += f"\n\nEnd of the output:\n{evidence.log_tail(log)}"
-    elif test_run.get("outcome") == evidence.OUTCOME_NOT_RUN:
+    elif test_run.get("outcome") == evidence.OUTCOME_NOT_RUN and not test_run.get("no_tests_on_purpose"):
         text += "\nThere is no recorded run to rely on: run the tests yourself and say so."
     return text

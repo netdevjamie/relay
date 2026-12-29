@@ -24,6 +24,9 @@ from tests.gate_fixtures import (
 from tests.rounds_fixtures import NOON, next_, reviewer_asks_for_changes
 from tests.walk_fixtures import UP_TO_REVIEW, config, finish_step, task_at  # noqa: F401
 
+# What these tests look at is not the stop for a build with no tests run.
+pytestmark = pytest.mark.usefixtures("no_checkout_no_tests")
+
 CLI = settings._CLI_CMD
 
 

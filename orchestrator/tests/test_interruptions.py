@@ -17,7 +17,7 @@ import demo
 import evidence
 import registry
 import settings
-from tests.demo_fixtures import TASKS, Dashboard, replace_role, workspace
+from tests.demo_fixtures import TASKS, Dashboard, replace_role, use_test_command, workspace
 from tests.test_everyday_commands import start_in_background, wait_until
 
 FIX, DESIGN = "cap-slug-length", "add-command-line"
@@ -31,11 +31,8 @@ def made(tmp_path):
 def slow_tests(made):
     """Relay's own run of the project's tests takes a while, and says when it has begun."""
     made.sleeps = 100_000 + secrets.randbelow(900_000)  # tells this test's sleep from another's
-    folder = made.repos / "slugify"
     begun = made.root / "tests-begun"
-    profile = folder / ".relay" / "profile.yaml"
-    profile.write_text(f"schema_version: 1\ncommands:\n  test: touch '{begun}'; sleep {made.sleeps}\n")
-    made.git(folder, "commit", "--quiet", "--all", "--message", "slow tests")
+    use_test_command(made, "slugify", f"touch '{begun}'; sleep {made.sleeps}")
     return begun
 
 
@@ -60,10 +57,7 @@ def checking(made):
 def test_an_abort_while_the_tests_run_is_final(made):
     """The run had read the task before the abort, and used to write it back as in progress."""
     go = made.root / "go"
-    folder = made.repos / "slugify"
-    (folder / ".relay" / "profile.yaml").write_text(
-        f"schema_version: 1\ncommands:\n  test: touch '{made.root}/begun'; while [ ! -e '{go}' ]; do sleep 0.05; done\n")
-    made.git(folder, "commit", "--quiet", "--all", "--message", "tests that wait")
+    use_test_command(made, "slugify", f"touch '{made.root}/begun'; while [ ! -e '{go}' ]; do sleep 0.05; done")
     made.new_task(TASKS[FIX], "--start")
     run = start_in_background(made, "run", FIX)
     wait_until((made.root / "begun").exists)

@@ -15,6 +15,8 @@ import arbiter_record
 import db
 import finding_origin
 import project_profile
+import registry
+import repo_tests
 import risk_record
 import settings
 import sizing
@@ -637,7 +639,16 @@ def list_payload(config: dict) -> dict:
                       "fix_rounds": gate["fix_rounds"]["count"] if "fix_rounds" in gate else None,
                       "time_limit": gate.get("time_limit"),
                       "latest_step": _latest_step_in_brief(latest_step)})
-    return _envelope("relay.list", {"tasks": tasks})
+    return _envelope("relay.list", {"tasks": tasks, "test_setups": _test_setups()})
+
+
+def _test_setups() -> list[dict] | None:
+    """Each registered repo's test setup; None when the registry cannot be read."""
+    try:
+        return [{"repo": setup.alias, "state": setup.state, "words": setup.words, "fix": setup.fix}
+                for setup in repo_tests.every_setup()]
+    except registry.RegistryError:
+        return None
 
 
 def print_json(payload: dict) -> None:

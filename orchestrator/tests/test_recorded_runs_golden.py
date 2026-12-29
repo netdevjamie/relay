@@ -8,6 +8,10 @@ the one-line summary, whether the command counts as confirmed, and the
 printed approval gate. Each test here puts the payloads into a test ledger
 as they were stored and compares what Relay makes of them now with that
 file, exactly.
+
+The gate and its print for a run that was `not_run` are the exception: they
+were written again on 2026-12-28, when a build with no tests run began to
+stop for the owner on a risky task too.
 """
 
 import contextlib

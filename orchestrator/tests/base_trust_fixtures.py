@@ -16,7 +16,7 @@ import commands
 import db
 import read_api
 import settings
-from tests.git_fixtures import commit_all, git
+from tests.git_fixtures import commit_all, git, register_with_tests
 
 
 @dataclass
@@ -39,7 +39,7 @@ def remote(tmp_path, monkeypatch, config) -> Remote:
     git(tmp_path, "clone", "-q", str(upstream), str(clone))
     worktree = tmp_path / "feature"
     git(clone, "worktree", "add", "-q", "-b", "feature", str(worktree), "origin/main")
-    settings.REGISTRY_PATH.write_text(f"repos:\n  app: {clone}\n")
+    register_with_tests(clone, "app")
     return Remote(upstream, clone, worktree)
 
 

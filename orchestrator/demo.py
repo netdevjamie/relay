@@ -18,6 +18,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from audit_ledger import AGENT_SESSION_VARIABLES
 from demo_scenarios import ALL_TASKS, CAP_SLUGS, COMMAND_LINE, PROJECTS
 
 ORCHESTRATOR = Path(__file__).resolve().parent
@@ -60,8 +61,9 @@ class Workspace:
             (programs / name).write_text(f'#!/bin/sh\nexec {runs} "$@"\n')
             (programs / name).chmod(0o755)
 
-    def relay(self, *arguments: str, may_fail: bool = False, cwd: Path | None = None) -> str:
-        done = subprocess.run([sys.executable, str(ORCHESTRATOR / "relay.py"), *arguments], env=self.env,
+    def relay(self, *arguments: str, may_fail: bool = False, cwd: Path | None = None,
+              env: dict[str, str] | None = None) -> str:
+        done = subprocess.run([sys.executable, str(ORCHESTRATOR / "relay.py"), *arguments], env=env or self.env,
                               cwd=cwd or self.root, capture_output=True, text=True)
         if done.returncode and not may_fail:
             raise DemoFailed(f"relay {' '.join(arguments)} ended with {done.returncode}:\n"
@@ -81,6 +83,14 @@ class Workspace:
         self.relay("init", str(repo), "--yes")
         self.git(repo, "add", "--all")
         self.git(repo, "commit", "--quiet", "--message", f"Start {name}")
+        self.accept_tests(name)
+
+    def accept_tests(self, name: str) -> None:
+        """Only an owner accepts a project's test command, never an agent's
+        session. This project and this home are the demo's own, so it does."""
+        owner = {variable: value for variable, value in self.env.items()
+                 if variable not in ("RELAY_SESSION", *(marker for marker, _ in AGENT_SESSION_VARIABLES))}
+        self.relay("profile", name, "--accept", env=owner)
 
     def new_task(self, task: dict, *flags: str, may_fail: bool = False) -> str:
         criteria = [part for line in task["criteria"] for part in ("--criterion", line)]

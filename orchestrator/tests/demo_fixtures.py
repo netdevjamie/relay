@@ -11,6 +11,7 @@ import urllib.error
 import urllib.request
 
 import demo
+import settings
 from demo_scenarios import ALL_TASKS
 
 TASKS = {task["id"]: task for task in ALL_TASKS}
@@ -25,6 +26,19 @@ def workspace(root, *projects: str) -> demo.Workspace:
     for name in projects:
         made.add_project(name)
     return made
+
+
+def use_test_command(made: demo.Workspace, name: str, command: str) -> None:
+    """Commit another test command for a project, already accepted. For one
+    that waits or never ends, which Relay could not run once to prove it."""
+    folder = made.repos / name
+    (folder / ".relay" / "profile.yaml").write_text(
+        f"schema_version: 1\ncommands:\n  test: {json.dumps(command)}\n")
+    made.git(folder, "commit", "--quiet", "--all", "--message", "another test command")
+    path = made.home / "registry.yaml"
+    listed = settings.load_yaml(path.read_text())
+    listed["test_setups"][name].update(command=command, test_report=None)
+    path.write_text(settings.dump_yaml(listed))
 
 
 def replace_role(made: demo.Workspace, shell: str) -> None:
