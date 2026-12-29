@@ -1,6 +1,6 @@
 # Examples
 
-Two things live here: a small app to try Relay on, and a brief to run against it. To use them, copy the app somewhere of its own, make it a git repository, run `relay init` in it, and give the brief to `relay start` (`docs/commands.md`).
+Two things live here: a small app to try Relay on, and a brief to run against it. To use them, copy the app somewhere of its own, make it a git repository, run `relay init` in it, commit, accept its test command with `relay profile slugify --accept`, and give the brief to `relay start` (`docs/commands.md`).
 
 ## `slugify/`: the sample app
 
@@ -11,7 +11,7 @@ $ python3 slugify.py "Creme Brulee, Two Ways!"
 creme-brulee-two-ways
 ```
 
-It has five tests and a `.relay/profile.yaml` that tells Relay how to run them. The tests use Python's own `unittest`, so nothing needs installing. Copy it somewhere, `git init` it, and register it with `relay register`.
+It has five tests and a `.relay/profile.yaml` that tells Relay how to run them. The tests use Python's own `unittest`, so nothing needs installing. Copy it somewhere, `git init` it, register it with `relay register`, commit, and run `relay profile <alias> --accept`.
 
 ## `briefs/add-max-length.md`: the brief
 

@@ -16,7 +16,7 @@ relay demo --keep             # keep the folder and say where it is
 
 ### `relay init`
 
-Sets up a project: makes the ledger on a new install, works out the test command, writes `.relay/profile.yaml` and registers the repository. It asks before it uses a test command it guessed. Commit the two files it writes.
+Sets up a project: makes the ledger on a new install, works out the test command, writes `.relay/profile.yaml` and registers the repository. It asks before it uses a test command it guessed. Commit what it writes (`.relay/` and `.relay.yaml`), then accept the command with `relay profile <alias> --accept`: no task starts before that (`docs/profile.md`, "Setting up a repo's tests"). It ends by saying where the project stands and what to run next.
 
 ```bash
 relay init
@@ -26,7 +26,7 @@ relay init --yes              # take what it finds, ask nothing
 
 ### `relay new`
 
-Writes a task's brief. `--start` also makes a branch and a checkout for it under `~/Projects/.relay/worktrees/` and starts the first role. Without `--risky` the task is taken to be risky. Relay never removes the checkout.
+Writes a task's brief. `--start` also makes a branch and a checkout for it under `~/Projects/.relay/worktrees/` and starts the first role. Without `--risky` the task is taken to be risky. Relay never removes the checkout. `--start` makes nothing when the project's tests are not set up, and prints the command that fixes it.
 
 ```bash
 relay new cap-title-length --repo shop --size fix --risky no \
@@ -91,7 +91,7 @@ relay start add-max-length --repo slugify --worktree ../slugify-add-max-length -
 relay start add-max-length --repo slugify --auto      # start the first role itself
 ```
 
-`--deploy` is a first guess that the task deploys; the Architect's plan decides whether Ops runs.
+It refuses a repo whose tests are not set up, and prints the command that fixes it (`docs/profile.md`, "Setting up a repo's tests"). `--deploy` is a first guess that the task deploys; the Architect's plan decides whether Ops runs.
 
 ### `relay next`
 
@@ -113,7 +113,7 @@ relay status add-max-length --json     # docs/json-api.md
 
 ### `relay list`
 
-Every task across every registered repo, with its phase and status.
+Every task across every registered repo, with its phase and status, then every registered repo with no test setup and the command that fixes each.
 
 ```bash
 relay list
@@ -228,7 +228,7 @@ When code was committed after you signed it off, the card offers `approve-commit
 
 ### `relay register`
 
-Adds a repo to Relay's registry under an alias, and writes a `.relay.yaml` naming that alias into the repo if it has none. Commit that file.
+Adds a repo to Relay's registry under an alias, and writes a `.relay.yaml` naming that alias into the repo if it has none. When the repo has no `.relay/profile.yaml`, it also looks for the likely test command and writes a draft profile that names it; it runs nothing. It ends by saying whether the repo's tests are set up, and what to do if they are not. Commit both files.
 
 ```bash
 relay register ~/slugify --alias slugify
@@ -238,14 +238,18 @@ relay register ~/slugify --alias slugify
 
 Checks a repo's `.relay/profile.yaml`, which tells Relay how to run its tests (`docs/profile.md`). Exits 0 only when the profile exists and has no errors.
 
+`--accept` is the owner's yes to its test command: Relay shows the command, runs it once and records the result and the number of tests. `--no-tests` records that a repo has none on purpose. Both are refused in an agent's shell (`docs/profile.md`, "Setting up a repo's tests").
+
 ```bash
 relay profile slugify
 relay profile ~/slugify --json
+relay profile slugify --accept
+relay profile company-handbook --no-tests
 ```
 
 ### `relay doctor`
 
-Says whether this machine is fit to run Relay. It checks that Python is new enough and can read XML (test results are XML), that git and Claude Code are on the PATH, that the config loads, that the live version is whole and its role files are the installed ones, that every registered repository is still there, that the ledger's event chain is unbroken, and that each open task still has its checkout. It changes nothing. An `ERROR` makes it exit 1; a `WARN` does not. It does not start a role or run a project's tests.
+Says whether this machine is fit to run Relay. It checks that Python is new enough and can read XML (test results are XML), that git and Claude Code are on the PATH, that the config loads, that the live version is whole and its role files are the installed ones, that every registered repository is still there and has a test setup, that the ledger's event chain is unbroken, and that each open task still has its checkout. It changes nothing. An `ERROR` makes it exit 1; a `WARN` does not. It does not start a role or run a project's tests.
 
 ```bash
 relay doctor

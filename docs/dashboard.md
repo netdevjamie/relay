@@ -39,7 +39,7 @@ There is no progress bar, no cost and no token count, because Relay does not mea
 
 ## Changing things
 
-Every change on the page runs the same `relay` command you could type, with the same checks, and is recorded the same way. The page never writes to the ledger itself. You can decide at a gate, leave a note, start or stop a role, abort, create a task, and add a project.
+Every change on the page runs the same `relay` command you could type, with the same checks, and is recorded the same way. The page never writes to the ledger itself. You can decide at a gate, leave a note, start or stop a role, abort, create a task, and add a project. Accepting a project's test command is done in a terminal (`relay profile <alias> --accept`), and no task starts in the project before that.
 
 - **A decision is for what you saw.** If the step, its report or the commit changed after the page was drawn, Relay refuses the answer and shows you the new state.
 - **Approving is not deploying.** Relay never pushes, merges or deploys, from the page or anywhere else.

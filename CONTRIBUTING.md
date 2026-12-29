@@ -31,6 +31,8 @@ Each module in the first table imports only from the modules above it and from t
 | Module | What it holds |
 | --- | --- |
 | `settings.py` | Paths, the phase and verdict vocabulary, config, the repo registry, the ledger connection |
+| `registry.py` | The registered projects, adding one, and what the owner recorded about each one's tests |
+| `repo_tests.py` | Whether each registered repo has a test setup its owner accepted, and recording one |
 | `providers.py` | Multi-model provider adapters (`claude`, `codex`, `agy`, `grok`, `custom`), sandbox rules, and binary resolution |
 | `live_stream.py` | Symlink-safe live run log tailing and hung-process detection bound to active process records |
 | `worktrees_view.py` | Read-only git worktree inspection across registered repos and opt-in external session summaries |
@@ -51,7 +53,6 @@ Each module in the first table imports only from the modules above it and from t
 | `board_view.py` | A gate's words, built from the read model and the report files: a task's one-line state, the headline, the ask and the findings |
 | `gate_card.py` | The phone's text: what waits on you, one gate's card with named choices, a report by name |
 | `commands.py` | Every `relay` command |
-| `registry.py` | The registered projects, and adding one |
 | `resume.py` | `relay run`, `relay resume` and `relay stop` |
 | `onboarding.py` | `relay init` and `relay new` |
 | `dashboard_view.py` | What the dashboard shows, as plain data, from the read API |
@@ -68,6 +69,7 @@ Each module in the first table imports only from the modules above it and from t
 | `seen_to_fail.py` | Whether a branch's new or changed tests fail at its base |
 | `scratch_checkout.py` | The throwaway checkouts Relay's extra test runs use |
 | `project_profile.py` | Reading and checking a repo's `.relay/profile.yaml` |
+| `test_finder.py` | The likely test command, from a repo's files, and the number of tests in a run's output |
 | `risk_hint.py` | The sizing hint, from the paths a branch changed |
 | `bounded_yaml.py` | Reading YAML Relay did not write (a profile, a report's frontmatter) with limits on size and shape |
 | `printable.py` | Untrusted text made safe to print on one line |

@@ -21,7 +21,9 @@ set -euo pipefail
 #   and keeps its code as a version to roll back to (DEPLOYMENT.md).
 #
 # What it does NOT do:
-#   - Register any repos (use `relay register` for that)
+#   - Register any repos, or set up their tests (`relay register` finds the
+#     test command, `relay profile <alias> --accept` runs it once and records
+#     it, and no task starts in a repo without that)
 #   - Copy, change or restore the ledger, tasks/, locks/, registry.yaml or
 #     config.yaml, which every version shares
 #   - Write anywhere but ${RELAY_HOME}, ~/.claude/agents and ~/.local/bin

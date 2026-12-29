@@ -60,9 +60,19 @@ The shapes below are pinned by `orchestrator/tests/test_read_api.py`.
         "started": "2026-10-03T14:00:00Z"
       }
     }
+  ],
+  "test_setups": [
+    {
+      "repo": "example-web",
+      "state": "not_set_up",
+      "words": "it has no .relay/profile.yaml, so Relay does not know how to run its tests",
+      "fix": "relay register /home/you/code/example-web --alias example-web"
+    }
   ]
 }
 ```
+
+`test_setups` lists every registered repo, by alias (`docs/profile.md`, "Setting up a repo's tests"): `state` is `set_up`, `none_on_purpose` or `not_set_up`, and `fix` is the command that sets it up, or `null`. It is `null` when the registry cannot be read. (Added 2026-12-28; a new key, so no version change.)
 
 Tasks are ordered by `task_id`. `status` is one of `in_progress`, `completed`, `blocked`, `abandoned`. `repo` and the timestamps can be `null` on tasks migrated from before the ledger. `latest_step` is the newest step in brief (see `latest_step` below; a list row leaves out `recorded` and the file), or `null` if the task has none. `automatic_rounds` is set only when `gate_kind` is `retry_limit`: the number of automatic rounds in a row that ran into the stopped phase (what `relay.status` gives in `retries` for the gate's `next_phase`). It is above `max_retries` when the limit was lowered under the task. It is `null` everywhere else. (Added 2026-10-07; a new key, so no version change.) `fix_rounds` is set only when the gate holds the list of highs per fix round (the gate key `fix_rounds`, below): the number of fix rounds the task has had. It is `null` everywhere else. (Added 2026-10-14; a new key, so no version change.) `time_limit` is the gate key `time_limit` (below) when `gate_kind` is `time_limit`, and `null` everywhere else. (Added 2026-11-20; a new key, so no version change.)
 
@@ -298,6 +308,7 @@ Runs recorded by a Relay with the harness checks also have the keys below, after
 - `base_log` and `seen_to_fail_log`: file names in the task folder for those extra runs' output, or `null`.
 - `harness_unchecked`: why Relay could not tell which harness files the branch changed (the commit where it left its base cannot be found, as for a branch with no history shared with it, or git could not list its changes, or the profile at the base commit Relay confirmed for the task could not be read), or `null`. A passing run with it set waits at an `approval` gate until the owner has accepted that commit.
 - `checks`: only in a run whose base names `checks`, in the order they ran: `{ "name", "command", "outcome", "exit_code", "duration_seconds", "log" }`. `outcome` is `passed`, `failed` or `timed_out`. A failed one makes the run `failed` with `exit_code` 0, the tests' own.
+- `no_tests_on_purpose`: the date the owner recorded that the repo has no tests on purpose, when that is why the outcome is `not_run`, or `null`. Added 2026-12-28.
 
 One thing a gate cannot know in advance: while a Builder or Tester verdict is waiting to be picked up, the gate may read `ready` with the next phase the verdict points to. `relay next` runs the tests first, and a run that does not pass sends the task back to the Builder instead.
 

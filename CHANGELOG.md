@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Relay sets up a project's tests and will not work without them. `relay init` and `relay register` find the likely test command and write it into a profile; `relay profile <repo> --accept` runs it once and records the result and the number of tests; `relay start` and `relay new --start` refuse a project with no accepted setup and print the command that fixes it; `relay profile <repo> --no-tests` records that a project has none on purpose. `relay list` and `relay doctor` name every project with no setup. Only the owner accepts: both flags are refused in an agent's shell.
+- `relay init` looks through the whole repository for the test command, not only at its top. A Python project whose test files need pytest is no longer given a `unittest` command that finds none of them.
+- `relay.list` in the JSON API gains `test_setups`, and a recorded test run gains `no_tests_on_purpose`. The schema version is still 5.
+
+### Changed
+
+- A build Relay could run no tests on stops for the owner whatever the task's risk. It used to go on when the task was risky.
+
+### Upgrading
+
+Each registered project needs its test command accepted once before its next task starts, also when it has a working profile: run `relay profile <repo> --accept` in a plain terminal. `relay list` names the projects that are left. Tasks already running go on without it. The ledger's version does not change.
+
 ## 0.4.0
 
 ### Added

@@ -390,6 +390,9 @@ What a rollback does not put back or undo:
   gate out from the verdict alone, so to it that task reads `ready` and
   `relay next` moves it on. Before rolling back, settle each such gate
   with `relay send-back` or `relay override`.
+- The test setups the owner accepted, kept in `registry.yaml` under
+  `test_setups`. Code from before them leaves them in the file and does not
+  read them, so it starts a task in a repo with no test setup.
 - A repo whose `.relay/profile.yaml` holds `test_files` or
   `known_flaws_doc`. Code from before the checks reads either as an
   unknown key, which is an error in the profile. Take both lines out of

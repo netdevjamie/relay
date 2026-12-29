@@ -1,6 +1,8 @@
 # Project profile: what Relay needs to know about this repo.
 # Save as .relay/profile.yaml in the repo and commit it.
 # Check it with:  relay profile <repo-alias>
+# Then accept it: relay profile <repo-alias> --accept
+# No task starts in the repo until its test command is accepted.
 # Field reference: docs/profile.md in the Relay repo.
 #
 # Unknown keys are errors, so delete what you don't need rather than leaving

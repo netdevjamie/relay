@@ -49,4 +49,5 @@ Then use the interactive multi-choice question tool (`AskUserQuestion`) to walk 
 1. Show the exact proposed changes to `"${RELAY_HOME:-$HOME/Projects/.relay}/config.yaml"` (and `.relay/profile.yaml` if setting up a repo).
 2. If `--dry-run` was passed, stop here with `[DRY RUN - NO FILES WRITTEN]`.
 3. Otherwise ask for a single `Yes, apply` confirmation before writing any file.
-4. After applying, run `relay doctor` (and `relay profile <alias>` if a repo was initialized) and print the exact next command (`relay demo --dashboard` or `relay new ...`).
+4. If a repo was initialized, its test command still needs the owner's yes, which Relay refuses to take from this session. Ask the user to commit `.relay/` and `.relay.yaml` and run `relay profile <alias> --accept` in a plain terminal (or `relay profile <alias> --no-tests` for a repo with no tests on purpose). No task starts there before that. Never run either for them.
+5. After applying, run `relay doctor` (and `relay profile <alias>` if a repo was initialized) and print the exact next command (`relay demo --dashboard` or `relay new ...`).

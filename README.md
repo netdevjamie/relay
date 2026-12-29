@@ -26,6 +26,7 @@ RELAY(1)                    Local Agent Orchestrator                   RELAY(1)
 
 ```bash
 relay init [REPO]                                  # detect tests, register repo, create ledger
+relay profile <alias> --accept | --no-tests        # accept its test command (run once), or record it has none
 relay new <id> --repo <alias> --size fix|feature|project --risky yes|no --goal "..." --start --auto
 relay run <id>                                     # advance role-to-role until done or owner gate
 relay waiting | relay card <id> | relay decide <id> <choice> --step N --gate KIND
@@ -72,6 +73,7 @@ Run your first real task:
 cd ~/code/my-project
 relay init                          # finds test command, writes .relay/profile.yaml
 git add .relay.yaml .relay && git commit -m "Configure Relay"
+relay profile my-project --accept   # your yes to that command: run once, tests counted, result recorded
 
 relay new cap-title-length --repo my-project --size fix --risky no \
   --goal "Titles longer than 80 characters are cut at a word." \
@@ -81,6 +83,8 @@ relay new cap-title-length --repo my-project --size fix --risky no \
 relay waiting                       # stay in the terminal
 relay dashboard                     # or open the optional localhost viewer
 ```
+
+> **No tests, no tasks:** Relay starts nothing in a repo until its test command has been accepted and has passed with at least one test. Accept it in a plain terminal; it is refused in an agent's shell. A repo with no tests on purpose takes `relay profile <alias> --no-tests`. `relay list` and `relay doctor` name every repo that is not set up ([`docs/profile.md`](docs/profile.md)).
 
 > **Note on `--auto`:** automatic dispatch launches agents non-interactively as your user (see [Security & Verification](#guarantees)). Omit `--auto` to print each role prompt and run it manually in any session you control.
 

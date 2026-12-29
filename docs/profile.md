@@ -5,9 +5,27 @@ Each repo that Relay works on commits `.relay/profile.yaml`. It tells Relay's ro
 ```
 relay profile <repo-alias-or-path>          # check it
 relay profile <repo-alias-or-path> --json   # the same, as JSON (docs/json-api.md)
+relay profile <repo-alias-or-path> --accept # accept its test command: run it once, record the result
+relay profile <repo-alias> --no-tests       # record that it has no tests, on purpose
 ```
 
 The exit code is 0 only when the profile exists and has no errors. Start from `templates/profile.yaml`. Relay's own profile is `.relay/profile.yaml` in this repo.
+
+## Setting up a repo's tests
+
+`relay start` and `relay new --start` refuse a repo with no accepted test setup, name it and print the one command that fixes it. Three steps set one up:
+
+1. **`relay init <path>`**, or `relay register <path> --alias <name>` when the ledger is already there, looks for the likely test command and, when the repo has no profile, writes one that names it. It reads `Cargo.toml`, `go.mod`, `Package.swift`, `mix.exs`, `deno.json`, `package.json`, pytest and `unittest` files, a .NET solution or test projects, and a `Makefile` with a `test` target, in that order. Nothing is run. When more than one is found, the profile names the first, and `relay register` prints the others. A pytest command is given a JUnit report that git ignores. An existing profile is never changed. When nothing is found, no profile is written and Relay says what to do.
+2. **Check the command, and commit the profile.** Relay tests commits, so a profile that is not committed cannot be accepted.
+3. **`relay profile <name> --accept`** shows the command, runs it once at that commit and records in Relay's registry how it came out and how many tests ran. It counts as set up only when it passes, leaves no unignored files behind and at least one test ran. The count comes from `test_report` when the profile names one, or else from the summary line that unittest, pytest, Jest, Vitest, Mocha, `node --test`, `bun test`, `deno test`, `cargo test`, `go test -v`, `mix test`, `dotnet test` or `swift test` prints. A command whose tests Relay cannot count does not count as set up; give it a `test_report`. (`go test` prints no count without `-v`.)
+
+An acceptance covers that exact command and report path, in that repo. `relay start` compares it with the profile in the task's own checkout, so a changed command is accepted again before the next task starts.
+
+**No tests, on purpose.** For a repo of documents, say, `relay profile <name> --no-tests` records that. It shows as "no tests, on purpose, <date>", never as passed, and its tasks go on without a test run. A repo with a profile cannot be recorded this way, and one that gets a profile later needs it accepted.
+
+**Only the owner** accepts a command or records that there are no tests: both are refused in a shell that an agent tool opened (the variables `docs/commands.md` names under `relay approve`). Run them in a plain terminal.
+
+`relay list` and `relay doctor` name every registered repo that is not set up, each with its fix.
 
 ## Status
 
@@ -20,7 +38,7 @@ One rule is fixed now because it shapes what a profile may promise: **an approva
 ## Rules
 
 - **Strict.** An unknown key is an error, so a typo can't be silently ignored.
-- **Read-only.** Relay never runs a command from the profile while checking it. The only profile command Relay runs today is `commands.test` and the `checks`, after the Builder and the Tester (see Checks and Test evidence).
+- **Read-only.** Relay never runs a command from the profile while checking it. The only profile command Relay runs today is `commands.test` and the `checks`: the test command once when the owner accepts it, and both after the Builder and the Tester (see Checks and Test evidence).
 - **No secret values.** A secret entry holds a name and a location, nothing else.
 - **How commands will be run.** Every command in a profile (`commands.*`, a target's `command` and `smoke`, a CLI's `check`) is one line of shell, run with `sh -c` from the repo root. `cd sub && make test` is fine. The test command is stopped after `test_timeout_seconds` (Relay's own config, default 1800) and the run counts as failed. The meaning of the existing strings will not change within schema version 1.
 - **Not the profile's to set.** A profile cannot set a role's permission mode, model, effort or time limit. They are Relay's own config (`config.yaml` in the install, documented in the README under "Running roles automatically"), so a branch cannot change how its own roles run.
@@ -76,7 +94,7 @@ When the Builder reports `ready-for-review`, or the Tester reports `pass` or `pa
 | `timed_out` | The command ran past the time limit and was stopped. | Back to the Builder. |
 | `uncommitted` | The run does not describe a commit: the worktree had uncommitted changes (nothing was run), or the test command left unignored files behind or moved the branch. | Back to the Builder. |
 | `profile_broken` | The branch removed or broke a profile that its base has, so there was nothing valid to run. | Back to the Builder. |
-| `not_run` | The repo has no valid profile (and neither does the task's base), is not a git checkout, or the task has no working directory. | Routes on the agent's verdict, and the next agent is told there is no recorded run. On a task that is not risky it stops for you after the Builder, because no Tester will run either. |
+| `not_run` | The repo has no valid profile (and neither does the task's base), is not a git checkout, or the task has no working directory. | After the Builder, stops for the owner, and the gate card says why; after the Tester, routes on the agent's verdict. The next agent is told there is no recorded run. For a repo recorded as having no tests on purpose, routes on the agent's verdict. |
 
 - Going back to the Builder this way counts toward the retry limit, like any other loop back.
 - **Counts.** Counts come from `test_report` when the run wrote that file. A report left over from an earlier run is ignored. "Tests run" is the report's tests minus its skipped, so a test turned into a skip counts as one fewer.
