@@ -289,7 +289,7 @@ relay promote checkin --size feature --risky no
 - **Not a code editor.** Use your editor and terminal; Relay owns verification, routing, and review state.
 - **Not a sandbox for untrusted code.** Roles run with the permissions you grant their CLI. Read [`docs/security.md`](docs/security.md) before turning on `--auto`.
 - **Not worth it for a 1-line typo.** Multi-role verification costs time and tokens; use it on changes that deserve a real review.
-- **Single-user local tool.** macOS and Linux (Python 3.11, 3.12, 3.13 tested in CI). Windows is unsupported.
+- **Single-user local tool.** macOS and Linux. Every change is tested on Linux with Python 3.11, 3.12 and 3.13; macOS is tested before a release. Windows is unsupported.
 
 ## SEE ALSO
 

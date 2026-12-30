@@ -1,0 +1,38 @@
+# Started by hand before a release. GitHub often has no free Mac, and a job
+# that never gets one fails, so this does not run on every change.
+name: mac
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  mac:
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0    # some tests run the released versions, from their tags
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install dependencies
+        run: pip install -r orchestrator/requirements.txt pytest pytest-xdist
+
+      - name: Run tests
+        working-directory: orchestrator
+        run: python -m pytest tests/ ../tools/tests -q -n auto
+
+      - name: Install as the README says, and run the demo
+        run: |
+          ./setup.sh
+          export PATH="$HOME/.local/bin:$PATH"
+          relay demo
+          relay doctor
